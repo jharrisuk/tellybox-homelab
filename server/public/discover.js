@@ -74,6 +74,18 @@ async function shelfPool(generation, jobs) {
 const handoffMarkerKey = 'tellybox-handoff';
 const handoffStateKey = 'tellybox-handoff-discover';
 const handoffTtl = 5 * 60 * 1000;
+// Set only when a home /?item=... link is followed from Discover, so the home
+// dialog can tell a real Discover return apart from a copied link or unknown
+// history. It holds no content data, is bounded, and expires with the handoff.
+const listOriginKey = 'tellybox-list-origin';
+function armListOrigin() {
+	try {
+		const marker = { path: '/discover', from: 'discover', at: Date.now(), expiresAt: Date.now() + handoffTtl };
+		const raw = JSON.stringify(marker);
+		if (raw.length > 512) return;
+		sessionStorage.setItem(listOriginKey, raw);
+	} catch {}
+}
 function discoverScroll() {
 	const host = document.scrollingElement || document.documentElement;
 	return host && Number.isFinite(host.scrollTop) ? host.scrollTop : 0;
@@ -284,7 +296,7 @@ function renderDetails(item) {
 	heading.append(poster(item), text);
 	body.append(heading, node('p', item.overview || 'No description available yet.', 'request-overview'));
 	if (Array.isArray(item.cast) && item.cast.length) body.append(node('p', 'Starring ' + item.cast.map(person => person.name).join(', '), 'discover-cast'));
-	if(item.vodId && !item.watchId){const watch=node('div',undefined,'request-actions');const stream=node('a',item.type==='tv'?'▶ Browse streamed episodes':'▶ Stream now','button primary');stream.href='/?item='+encodeURIComponent(item.vodId)+'&from=discover';stream.addEventListener('click',saveHandoffState);watch.append(stream);body.append(watch,node('p','Prefer a local copy? Request it below.','request-feedback'));}
+	if(item.vodId && !item.watchId){const watch=node('div',undefined,'request-actions');const stream=node('a',item.type==='tv'?'▶ Browse streamed episodes':'▶ Stream now','button primary');stream.href='/?item='+encodeURIComponent(item.vodId)+'&from=discover';stream.addEventListener('click',()=>{saveHandoffState();armListOrigin();});watch.append(stream);body.append(watch,node('p','Prefer a local copy? Request it below.','request-feedback'));}
 	body.append(TellyboxTaste.controls(item));
 	const inputs = [];
 	if (item.type === 'tv') {
@@ -299,13 +311,13 @@ function renderDetails(item) {
 			fieldset.append(all);
 		}
 		for (const season of item.seasons) {
-			const description = node('span', season.name + ' ');
+			const description = node('span', season.name + (season.year ? ` \u00b7 ${season.year}` : '') + ' ');
 			description.append(node('small', `\u00b7 ${season.episodes} episodes \u00b7 ${jserverUI.status(season.statusLabel).toLowerCase()}`));
 			if (item.watchId && season.status === 5) {
 				const row = node('div', 'season-choice available-season');
 				const open = node('a', 'Open season \u2192', 'season-open');
 				open.href = '/?item=' + encodeURIComponent(item.watchId) + '&season=' + season.number + '&from=discover';
-				open.addEventListener('click', saveHandoffState);
+				open.addEventListener('click', () => { saveHandoffState(); armListOrigin(); });
 				description.append(open);
 				row.append(description); fieldset.append(row);
 				continue;
@@ -321,7 +333,7 @@ function renderDetails(item) {
 	const actions = node('div', undefined, 'request-actions');
 	
 	const localSeasons = item.type === 'tv' && item.seasons.some(season => season.status === 5);
-	if (item.watchId && (item.type === 'movie' || !localSeasons)) { const link = node('a', item.type === 'tv' ? 'Open series' : 'Watch in Tellybox', 'button primary'); link.href = '/?item=' + encodeURIComponent(item.watchId) + '&from=discover'; link.addEventListener('click', saveHandoffState); actions.append(link); }
+	if (item.watchId && (item.type === 'movie' || !localSeasons)) { const link = node('a', item.type === 'tv' ? 'Open series' : 'Watch in Tellybox', 'button primary'); link.href = '/?item=' + encodeURIComponent(item.watchId) + '&from=discover'; link.addEventListener('click', () => { saveHandoffState(); armListOrigin(); }); actions.append(link); }
 	const request = node('button', item.watchId ? (item.type === 'tv' ? 'Add missing seasons' : 'Local copy available') : item.type === 'tv' ? 'Add seasons to local collection' : 'Add to local collection', 'button ' + (item.watchId ? 'secondary' : 'primary'));
 	const canRequest = item.watchId ? item.type === 'tv' && item.seasons.some(s => s.requestable) : item.type === 'tv' ? item.seasons.some(s => s.requestable) : item.requestable;
 	if (canRequest) actions.append(request);

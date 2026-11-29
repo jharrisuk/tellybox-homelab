@@ -10,8 +10,8 @@
 		<script src="/qbittorrent-settings.js?v=20261119-140" defer></script>
 	<link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/style.css?v=20261122s">
 	<script src="/auth.js" defer></script>
-	<script src="/navigation.js" defer></script>
-	<script src="/people-directory.js" defer></script><script src="/people.js" defer></script><script src="/remote-controls.js" defer></script><script src="/login-protection.js" defer></script><script src="/admin-downloads.js" defer></script><script src="/apps.js" defer></script><script src="/viewer-preferences.js" defer></script><script src="/playback-defaults-settings.js" defer></script><script src="/paused-timeout-settings.js" defer></script><script src="/sport-settings.js?v=20261122s" defer></script><script src="/maintenance-settings.js" defer></script><script src="/settings.js" defer></script><script src="/server-health.js" defer></script>
+	<script src="/navigation.js?v=20261129" defer></script>
+	<script src="/people-directory.js" defer></script><script src="/people.js" defer></script><script src="/remote-controls.js" defer></script><script src="/login-protection.js" defer></script><script src="/admin-downloads.js" defer></script><script src="/apps.js" defer></script><script src="/viewer-preferences.js" defer></script><script src="/playback-defaults-settings.js" defer></script><script src="/paused-timeout-settings.js" defer></script><script src="/sport-settings.js?v=20261122s" defer></script><script src="/maintenance-settings.js" defer></script><script src="/settings.js" defer></script><script src="/settings-agent.js" defer></script><script src="/server-health.js" defer></script>
 	<script src="/connection-status.js" defer></script>
 	<script src="/activity-summary.js" defer></script>
 	<script src="/settings-activity.js" defer></script>
@@ -130,6 +130,12 @@
 				<label class="preference-row"><span><strong>Who is blocked</strong><small>You can always get back in to turn it off.</small></span><select id="maintenanceScope"><option value="both">Everyone</option><option value="remote">Remote only</option><option value="local">At home only</option></select></label>
 				<p id="maintenanceMessage" role="status"></p>
 				<button id="maintenanceToggle" class="button primary" type="button">Turn maintenance on</button>
+			</section>
+			<section class="settings-box" id="assistantSettings" aria-labelledby="assistantHeading">
+				<div class="settings-heading"><div><p class="eyebrow">OPTIONAL ASSISTANT</p><h2 id="assistantHeading">Ask Tellybox</h2></div><a class="button secondary" id="openAssistant" href="/agent" hidden>Open the assistant &rarr;</a></div>
+				<p class="auth-note">The assistant is configured in the HomeLab setup page on port 8990. This page shows its current state. Off by default; changes are audited there.</p>
+				<p id="assistantMessage" role="status">Checking the assistant…</p>
+				<p><a class="button secondary" id="assistantSetupLink" href="#" target="_blank" rel="noopener noreferrer">Open assistant setup &nearr;</a></p>
 			</section>
 			<div id="installationSettings" class="settings-box" hidden>
 				<div class="settings-heading"><div><h2>Installation settings</h2><p>Manage services, notifications and your relay.</p></div><a id="installationSettingsLink" class="button secondary" target="_blank" rel="noopener noreferrer" aria-label="Installation settings (opens in new tab)">Open installation settings &nearr;</a></div>
