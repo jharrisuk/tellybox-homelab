@@ -125,7 +125,9 @@ test('local bypass, remote authentication, audit privacy, revocation and persist
 	assert.match(setCookie, /HttpOnly/); assert.match(setCookie, /SameSite=Strict/);
 	const cookie = setCookie.split(';')[0];
 	assert.equal((await request('remote', '/api/items', undefined, cookie)).status, 200);
-	assert.equal((await request('remote', '/api/activity', undefined, cookie)).status, 403);
+	// A remote installation-password session is an administrator: the Activity
+	// page and the full log API must agree, not just the summary.
+	assert.equal((await request('remote', '/api/activity', undefined, cookie)).status, 200);
 	assert.equal((await request('remote', '/api/auth/tunnel', undefined, cookie)).status, 403);
 	assert.equal((await request('remote', '/api/auth/revoke', {}, cookie)).status, 403);
 	assert.equal((await request('remote', '/api/auth/password', { password }, cookie)).status, 403);

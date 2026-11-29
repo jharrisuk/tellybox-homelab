@@ -154,6 +154,7 @@ function fakeNode(properties = {}) {
 			}
 		},
 		remove() { if (this.parent) { this.parent.children = this.parent.children.filter(child => child !== this); this.parent = null; } },
+		appendChild(item) { this.append(item); return item; },
 		querySelector(selector) {
 			if (selector === '[data-library="home"]') return this.children.find(child => child.attributes['data-library'] === 'home') || null;
 			return null;
@@ -168,6 +169,66 @@ function fakeNode(properties = {}) {
 	};
 	return node;
 }
+
+test('the admin assistant launcher is hidden for viewers, disabled and assistant/share pages', async () => {
+	const style = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
+	assert.match(navigationSource, /role === 'admin' && state\.enabled === true/);
+	assert.match(navigationSource, /aria-label', 'Ask Tellybox'/);
+	assert.match(style, /\.agent-launcher/);
+	assert.match(style, /width: 48px/);
+	assert.match(style, /env\(safe-area-inset-bottom/);
+	assert.match(style, /:focus-visible/);
+
+	async function run(pathname, state) {
+		const body = fakeNode({ tagName: 'body' });
+		const settings = fakeNode({ id: 'remoteSettings', hidden: true });
+		const nav = fakeNode({ tagName: 'nav', children: [] });
+		const account = fakeNode({ children: [] });
+		const header = fakeNode();
+		const toggle = fakeNode();
+		const panel = fakeNode({
+			children: [nav, account],
+			querySelector(selector) { return selector === 'nav' ? nav : selector === '.account-actions' ? account : null; }
+		});
+		const document = {
+			body,
+			activeElement: null,
+			querySelector: selector => selector === '.topbar' ? header
+				: selector === '#menuToggle' ? toggle
+					: selector === '#siteNavigation' ? panel
+						: selector === '#remoteSettings' ? settings
+							: selector === '.agent-launcher' ? body.children.find(child => child.className === 'agent-launcher') || null
+								: null,
+			createElement: () => fakeNode(),
+			createElementNS: () => fakeNode(),
+			createComment: () => fakeNode(),
+			addEventListener() {}
+		};
+		const context = vm.createContext({
+			document, location: { pathname, search: '' }, URLSearchParams,
+			matchMedia: () => ({ matches: false, addEventListener() {} }),
+			fetch: async url => ({
+				ok: true,
+				json: async () => String(url).includes('/api/agent/state') ? state : { local: true, home: false, authenticated: true }
+			})
+		});
+		vm.runInContext(navigationSource, context);
+		await new Promise(resolve => setImmediate(resolve));
+		return body.children.find(child => child.className === 'agent-launcher') || null;
+	}
+
+	const admin = await run('/', { role: 'admin', enabled: true });
+	assert.ok(admin);
+	assert.equal(admin.hidden, false);
+	assert.equal(admin.href, '', 'the launcher opens the popup, not /agent');
+	assert.equal(admin.attributes['aria-label'], 'Ask Tellybox');
+	assert.equal((await run('/', { role: 'viewer', enabled: true })).hidden, true);
+	assert.equal((await run('/', { role: 'admin', enabled: false })).hidden, true);
+	assert.equal(await run('/agent', { role: 'admin', enabled: true }), null);
+	assert.equal(await run('/login', { role: 'admin', enabled: true }), null);
+	assert.equal(await run('/share/abc', { role: 'admin', enabled: true }), null);
+	assert.equal(await run('/share-player.html', { role: 'admin', enabled: true }), null);
+});
 
 test('the shared topbar is one canonical line and includes the 132 Activity entry', async () => {
 	let access = { local: false, home: false, authenticated: true };
