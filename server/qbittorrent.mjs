@@ -5,10 +5,11 @@
  * saved by the installation owner, never to a browser-supplied URL, and never
  * follows redirects. Credentials and torrent hashes stay on the server.
  *
- * Monitoring is read-only. The separate delete action accepts exactly one
- * server-resolved hash and is reachable only through a one-use confirmation
- * token bound to the owner session, the action and the configuration
- * generation. No bulk, empty or "all" hash can be produced here.
+ * Monitoring is read-only. The separate delete, pause, resume and recheck
+ * actions accept exactly one server-resolved hash and are reachable only
+ * through a one-use confirmation token bound to the owner session, the action
+ * and the configuration generation. No bulk, empty or "all" hash can be
+ * produced here.
  */
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -53,6 +54,7 @@ const NOTICES = Object.freeze({
 	changed: 'The torrent changed after it was reviewed. Refresh and review it again.',
 	replay: 'That confirmation has expired or was already used. Review the torrent again.',
 	'source-changed': 'The qBittorrent connection changed. Refresh the list before trying again.',
+	'not-recheckable': 'That torrent is not in a state that can be force-rechecked right now (it may be downloading, checking or moving). Pause it or wait for it to finish, then try again.',
 	'owner-required': 'The installation administrator session is no longer valid. Sign in again.',
 	'backoff': 'qBittorrent checks are paused briefly after a failure.',
 	'invalid-filter': 'Choose one of the supported download filters: downloading, seeding or all.',
@@ -140,6 +142,19 @@ const QUEUED_STATES = Object.freeze(['queuedDL', 'queuedUP']);
 const PAUSED_STATES = Object.freeze(['pausedDL', 'pausedUP', 'stoppedDL', 'stoppedUP']);
 const CHECKING_STATES = Object.freeze(['checkingDL', 'checkingUP', 'checkingResumeData', 'queuedForChecking']);
 const OTHER_ERROR_STATES = Object.freeze(['error', 'missingFiles']);
+// A torrent may be force-rechecked only when it is not actively transferring
+// data, not already checking, and not in a transient state that a recheck
+// would disrupt. Paused and completed/seeding torrents qualify, plus error and
+// missing-files states where a recheck is the normal remedy. Active downloads,
+// queued downloads, metadata fetches, checking, moving and allocating do not.
+const RECHECKABLE_STATES = Object.freeze([
+	'pausedDL', 'pausedUP', 'stoppedDL', 'stoppedUP',
+	'uploading', 'forcedUP', 'stalledUP', 'queuedUP',
+	'error', 'missingFiles'
+]);
+function isRecheckable(item) {
+	return Boolean(item) && RECHECKABLE_STATES.includes(item.state);
+}
 
 function stateBucket(state, progress) {
 	if (DOWNLOADING_STATES.includes(state)) return 'downloading';
@@ -1455,7 +1470,9 @@ export function createQbittorrent({ file, fetcher = fetch, clock = Date.now, tim
 		if (!configured(reviewed.target)) throw new QbitError('unconfigured', NOTICES.unconfigured, 409);
 		if (!reviewed.enabled) throw new QbitError('disabled', NOTICES.disabled, 409);
 		const deleteFiles = action === 'remove' ? false : action === 'delete-files' ? true : null;
-		if (deleteFiles === null) throw new QbitError('invalid', 'Choose either remove or delete files.', 400);
+		if (deleteFiles === null && action !== 'pause' && action !== 'resume' && action !== 'recheck') {
+			throw new QbitError('invalid', 'Choose remove, delete files, pause, resume or recheck.', 400);
+		}
 		if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) throw new QbitError('not-found', NOTICES['not-found'], 404);
 		const known = idMap.get(id);
 		if (!known) throw new QbitError('not-found', NOTICES['not-found'], 404);
@@ -1465,6 +1482,9 @@ export function createQbittorrent({ file, fetcher = fetch, clock = Date.now, tim
 		await revalidateOwner(verifyOwner);
 		assertReviewed(reviewed);
 		if (!item) throw new QbitError('not-found', NOTICES['not-found'], 404);
+		if (action === 'recheck' && !isRecheckable(item)) {
+			throw new QbitError('not-recheckable', NOTICES['not-recheckable'], 409);
+		}
 		pruneTokens();
 		const token = randomBytes(32).toString('hex');
 		const expiresAt = clock() + TOKEN_MS;
@@ -1507,6 +1527,12 @@ export function createQbittorrent({ file, fetcher = fetch, clock = Date.now, tim
 		if (clock() > entry.expiresAt) throw new QbitError('replay', NOTICES.replay, 409);
 		if (!current) return refused(entry, 'not-found', NOTICES['not-found']);
 		if (fingerprint(current) !== entry.fingerprint) throw new QbitError('changed', NOTICES.changed, 409);
+		// A recheck is only offered for states qBittorrent can actually verify.
+		// Re-assert it against the freshly read row so a torrent that moved into
+		// an active state after the preview is refused before any write.
+		if (entry.action === 'recheck' && !isRecheckable(current)) {
+			return { ok: false, outcome: 'not-recheckable', status: 409, message: NOTICES['not-recheckable'], needsRecheck: false };
+		}
 		// Revalidate the live owner before doing any further upstream work, then
 		// recheck the captured revision after that awaited check.
 		await revalidateOwner(verifyOwner);
@@ -1517,7 +1543,7 @@ export function createQbittorrent({ file, fetcher = fetch, clock = Date.now, tim
 		}
 		let cookie;
 		try {
-			// A destructive request uses a fresh login for the captured target,
+			// A write request uses a fresh login for the captured target,
 			// never a global SID that may belong to a different revision.
 			cookie = await cookieFor(entry, { fresh: true });
 		} catch (error) {
@@ -1533,19 +1559,28 @@ export function createQbittorrent({ file, fetcher = fetch, clock = Date.now, tim
 			throw error;
 		}
 		if (clock() > entry.expiresAt) throw new QbitError('replay', NOTICES.replay, 409);
+		// Pause and resume are one-hash toggles: a modern WebUI uses stop/start,
+		// an older WebUI uses pause/resume. Delete keeps its own documented form.
+		const toggle = entry.action === 'pause' || entry.action === 'resume';
+		const recheck = entry.action === 'recheck';
+		const modern = apiAtLeast(2, 11, 0);
+		const route = entry.action === 'pause' ? (modern ? '/api/v2/torrents/stop' : '/api/v2/torrents/pause')
+			: entry.action === 'resume' ? (modern ? '/api/v2/torrents/start' : '/api/v2/torrents/resume')
+				: recheck ? '/api/v2/torrents/recheck'
+					: '/api/v2/torrents/delete';
 		let response;
 		try {
-			// The only destructive request. It goes to entry.target, not config().
+			// The only write request. It goes to entry.target, not config().
 			// There is deliberately no automatic re-authentication retry.
-			response = await rawRequest(entry.target, '/api/v2/torrents/delete', {
+			response = await rawRequest(entry.target, route, {
 				method: 'POST',
-				form: { hashes: entry.hash, deleteFiles: entry.deleteFiles ? 'true' : 'false' }
+				form: (toggle || recheck) ? { hashes: entry.hash } : { hashes: entry.hash, deleteFiles: entry.deleteFiles ? 'true' : 'false' }
 			}, cookie);
 		} catch (error) {
 			if (error?.code === 'source-changed') return refused(entry, 'source-changed', NOTICES['source-changed']);
 			if (error?.code === 'timeout' || error?.code === 'unreachable') return {
 				ok: false, outcome: 'unknown', status: 502, deleteFiles: entry.deleteFiles,
-				message: 'The delete request may have reached qBittorrent, but no answer arrived. Check qBittorrent before trying again. Tellybox will not repeat this request automatically.',
+				message: 'The ' + (recheck ? 'recheck' : toggle ? entry.action : 'delete') + ' request may have reached qBittorrent, but no answer arrived. Check qBittorrent before trying again. Tellybox will not repeat this request automatically.',
 				needsRecheck: true
 			};
 			throw error;
@@ -1557,6 +1592,50 @@ export function createQbittorrent({ file, fetcher = fetch, clock = Date.now, tim
 			throw new QbitError('unreachable', NOTICES.unreachable, 502);
 		}
 		try { await readLimited(response, maxBody); } catch {}
+		if (toggle) {
+			// Verify the resulting state by re-reading the row. An unreadable or
+			// missing row is unknown, never a guessed success.
+			const wantPaused = entry.action === 'pause';
+			let after = null;
+			try { after = await findByHash(entry.hash, entry); } catch { after = null; }
+			const verified = Boolean(after) && after.paused === wantPaused;
+			return {
+				ok: true,
+				outcome: verified ? (wantPaused ? 'paused' : 'resumed') : after ? 'submitted' : 'unknown',
+				action: entry.action,
+				paused: after ? after.paused : null,
+				needsRecheck: !verified,
+				verifiedAt: clock(),
+				message: verified
+					? wantPaused
+						? 'qBittorrent accepted the request and the torrent is now paused.'
+						: 'qBittorrent accepted the request and the torrent is running again.'
+					: after
+						? 'qBittorrent accepted the request, but the torrent has not reached the expected state yet. Check qBittorrent to confirm.'
+						: 'qBittorrent accepted the request, but the resulting state could not be verified. Check qBittorrent to confirm.'
+			};
+		}
+		if (recheck) {
+			// Verify the torrent actually entered a checking state. A fast recheck
+			// can finish before the read lands, so a still-listed row is reported
+			// as submitted rather than guessed as a completed recheck.
+			let after = null;
+			try { after = await findByHash(entry.hash, entry); } catch { after = null; }
+			const verified = Boolean(after) && after.checking;
+			return {
+				ok: true,
+				outcome: verified ? 'rechecking' : after ? 'submitted' : 'unknown',
+				action: entry.action,
+				checking: after ? after.checking : null,
+				needsRecheck: !verified,
+				verifiedAt: clock(),
+				message: verified
+					? 'qBittorrent accepted the request and the torrent is now being rechecked.'
+					: after
+						? 'qBittorrent accepted the recheck request, but the torrent has not entered a checking state yet. Check qBittorrent to confirm.'
+						: 'qBittorrent accepted the recheck request, but the resulting state could not be verified. Check qBittorrent to confirm.'
+			};
+		}
 		let verification = 'unknown';
 		try {
 			const after = await findByHash(entry.hash, entry);

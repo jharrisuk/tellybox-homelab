@@ -121,7 +121,7 @@ export function createWorkerPlayers({ upstream, maxSessions = 3, paceInput = tru
 			if (!/^[a-f0-9-]{36}$/i.test(params.channelId || '')) throw fail('Invalid channel.', 400);
 			return direct.start({ id: params.channelId, nonstop: mode === 'nonstop' }, {
 				quality: options.quality, compatibility: Boolean(options.compatibility), audioIndex: options.audioIndex,
-				capabilities: options.capabilities, onStopped: options.onStopped,
+				capabilities: options.capabilities, onStopped: options.onStopped, onState: options.onState,
 				openStream: signal => upstream.liveStream(params.channelId, { signal })
 			});
 		}

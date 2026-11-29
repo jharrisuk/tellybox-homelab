@@ -181,6 +181,63 @@ export function createSetup({ directory, apply = async () => {}, status = () => 
 			return res.status(error.status || 500).json({ error: error.status ? error.message : 'The Home Assistant token could not be changed.' });
 		}
 	});
+	// The assistant switch is the same auth-data/agent.json the media process
+	// reads. The gateway is the only writer: this setup page bridges to
+	// /api/agent/config so the audit line is produced once, and returns 503
+	// rather than writing the file directly when the gateway is down.
+	const agentFile = path.join(directory, 'access', 'agent.json');
+	const agentDisabled = path.join(directory, 'access', 'agent-disabled');
+	const agentModel = process.env.AGENT_MODEL || 'deepseek/deepseek-flash';
+	const mainOrigin = `http://127.0.0.1:${Number(process.env.PORT || 8082)}`;
+	function agentFileState() {
+		try { return { enabled: JSON.parse(readFileSync(agentFile, 'utf8'))?.enabled === true }; }
+		catch { return { enabled: false }; }
+	}
+	async function gatewayAgent(method = 'GET', body) {
+		try {
+			const response = await fetcher(mainOrigin + '/api/agent/config', {
+				method,
+				headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), Origin: mainOrigin },
+				body: body ? JSON.stringify(body) : undefined,
+				signal: AbortSignal.timeout(2500),
+				redirect: 'error'
+			});
+			if (!response.ok) { try { await response.body?.cancel(); } catch { /* ignore */ } return null; }
+			return await response.json();
+		} catch { return null; }
+	}
+	async function agentStatus() {
+		const gateway = await gatewayAgent();
+		const file = agentFileState();
+		let reachable = false;
+		try {
+			const response = await fetcher('http://tellybox-agent:49374/api/info', { signal: AbortSignal.timeout(2000), redirect: 'error' });
+			reachable = [200, 401, 403].includes(response.status);
+			try { await response.body?.cancel(); } catch { /* ignore */ }
+		} catch { /* not reachable */ }
+		return {
+			enabled: gateway?.enabled === true || (gateway === null && file.enabled),
+			killSwitch: gateway?.killSwitch === true || existsSync(agentDisabled),
+			envDisabled: gateway?.envDisabled === true,
+			available: gateway?.available === true || reachable,
+			reachable,
+			model: gateway?.model || agentModel,
+			keyConfigured: typeof gateway?.keyConfigured === 'boolean' ? gateway.keyConfigured : null,
+			gateway: gateway !== null
+		};
+	}
+	app.get('/api/setup/agent', async (req, res) => {
+		res.set('Cache-Control', 'no-store');
+		res.json(await agentStatus());
+	});
+	app.post('/api/setup/agent', async (req, res) => {
+		res.set('Cache-Control', 'no-store');
+		if (req.body?.action === 'test') return res.json(await agentStatus());
+		if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'Choose whether the assistant is on.' });
+		const gateway = await gatewayAgent('POST', { enabled: req.body.enabled });
+		if (!gateway) return res.status(503).json({ error: 'The main Tellybox gateway is not running. Start the new server before changing the assistant.' });
+		res.json(await agentStatus());
+	});
 	// The refresh job on the nightly host gets its own writable ingest token.
 	// The route mirrors the Home Assistant lifecycle exactly and is protected
 	// by the same owner-session guard on /api/setup.

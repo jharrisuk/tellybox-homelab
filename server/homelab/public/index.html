@@ -4,7 +4,7 @@
 	<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 	<meta name="robots" content="noindex,nofollow"><meta name="theme-color" content="#101510">
 	<title>Tellybox HomeLab · Setup</title>
-	<link rel="stylesheet" href="/setup.css?v=20261123a"><script src="/setup.js" type="module"></script>
+	<link rel="stylesheet" href="/setup.css?v=20261128b"><script src="/setup.js?v=20261128b" type="module"></script>
 	<script src="/server-version.js" defer></script>
 </head>
 <body>
@@ -28,7 +28,7 @@
 			</section>
 			<section class="integration-section optional-addons" id="optionalIntegrations">
 				<h2>Optional add-ons</h2>
-				<div id="optionalGroups"></div>
+				<div id="optionalGroups">
 				<details class="service service-row" id="qbittorrentPanel" data-enabled="false">
 					<summary class="service-row-heading">
 						<span class="service-row-title"><strong>qBittorrent</strong><span class="service-row-description">Download statistics from qBittorrent</span></span>
@@ -79,6 +79,25 @@
 						<p id="homeAssistantMessage" role="status" aria-live="polite"></p>
 					</div>
 				</details>
+				<details class="service service-row" id="agentPanel" data-enabled="false">
+					<summary class="service-row-heading">
+						<span class="service-row-title"><strong>Ask Tellybox</strong><span class="service-row-description" id="agentDescription">Optional OpenCode assistant · DeepSeek Flash</span></span>
+						<span class="service-state" id="agentState">Not set up</span>
+						<svg class="service-chevron" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"></path></svg>
+					</summary>
+					<div class="service-row-body">
+						<p>A local OpenCode assistant. Administrators can ask it to check the stack; viewers get read-only answers. It cannot push to git. Off by default.</p>
+						<div id="agentStatus" class="relay-health" role="status" aria-live="polite">Checking the assistant...</div>
+						<label><input id="agentEnabled" type="checkbox"> Enable the assistant. No model calls are made until this is on.</label>
+						<p class="auth-note">Model <strong id="agentModel">deepseek/deepseek-flash</strong> · Runtime <span id="agentRuntime">checking</span> · Key <span id="agentKey">checking</span></p>
+						<div class="relay-actions">
+							<button id="agentSave" class="primary" type="button">Save assistant setting</button>
+							<button id="agentTest" type="button">Test connection</button>
+						</div>
+						<p id="agentMessage" class="test-result" role="status"></p>
+					</div>
+				</details>
+				</div>
 			</section>
 			<section class="panel" id="relayPanel">
 				<p class="eyebrow">REMOTE VIEWING</p><h2>Your relay</h2>

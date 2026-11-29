@@ -60,6 +60,15 @@ async function startQb(t) {
 			state.torrents = state.torrents.filter(item => !String(form.get('hashes') || '').split('|').includes(item.hash));
 			return text(200, '');
 		}
+		if (['/api/v2/torrents/stop', '/api/v2/torrents/start', '/api/v2/torrents/pause', '/api/v2/torrents/resume'].includes(url.pathname)) {
+			const form = new URLSearchParams(body);
+			const hashes = String(form.get('hashes') || '').split('|');
+			const paused = url.pathname.endsWith('/stop') || url.pathname.endsWith('/pause');
+			state.torrents = state.torrents.map(item => hashes.includes(item.hash)
+				? { ...item, state: paused ? (item.progress >= 1 ? 'stoppedUP' : 'stoppedDL') : (item.progress >= 1 ? 'uploading' : 'downloading') }
+				: item);
+			return text(200, '');
+		}
 		return text(404, '');
 	});
 	t.after(() => { server.closeAllConnections?.(); server.close(); });
@@ -176,6 +185,31 @@ test('qBittorrent is owner-session only, CSRF-bound and makes no request before 
 	response = await call('/api/qbittorrent/delete', { method: 'POST', body: { hashes: 'all' }, headers: owner });
 	assert.equal(response.status, 409);
 	assert.equal(qb.state.calls.filter(item => item.path === '/api/v2/torrents/delete').length, beforeDelete);
+
+	// A pause confirmation through the owner routes uses the modern stop route,
+	// verifies the paused state and never deletes. Resume uses start.
+	const pauseReview = await call('/api/qbittorrent/confirm', { method: 'POST', body: { id: body.rows[0].id, action: 'pause' }, headers: owner });
+	assert.equal(pauseReview.status, 200);
+	const pauseToken = (await pauseReview.json()).token;
+	assert.match(pauseToken, /^[a-f0-9]{64}$/);
+	const paused = await call('/api/qbittorrent/delete', { method: 'POST', body: { token: pauseToken }, headers: owner });
+	assert.equal(paused.status, 200);
+	const pausedBody = await paused.json();
+	assert.equal(pausedBody.ok, true);
+	assert.equal(pausedBody.action, 'pause');
+	assert.equal(pausedBody.paused, true);
+	assert.ok(qb.state.calls.some(item => item.path === '/api/v2/torrents/stop'));
+	assert.equal(qb.state.calls.filter(item => item.path === '/api/v2/torrents/delete').length, beforeDelete, 'a pause never deletes');
+
+	const resumeReview = await call('/api/qbittorrent/confirm', { method: 'POST', body: { id: body.rows[0].id, action: 'resume' }, headers: owner });
+	assert.equal(resumeReview.status, 200);
+	const resumed = await call('/api/qbittorrent/delete', { method: 'POST', body: { token: (await resumeReview.json()).token }, headers: owner });
+	assert.equal(resumed.status, 200);
+	const resumedBody = await resumed.json();
+	assert.equal(resumedBody.ok, true);
+	assert.equal(resumedBody.action, 'resume');
+	assert.equal(resumedBody.paused, false);
+	assert.ok(qb.state.calls.some(item => item.path === '/api/v2/torrents/start'));
 
 	response = await call('/api/qbittorrent/config', { method: 'POST', body: { enabled: false }, headers: { Origin: 'https://evil.test', ...owner } });
 	assert.equal(response.status, 403);

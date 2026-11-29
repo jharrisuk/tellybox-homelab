@@ -230,6 +230,20 @@ export function createDispatcharr({ file, origin = 'http://127.0.0.1:1', fetcher
 			return(await request(route,{...options,headers:await authHeaders()})).json();
 		}
 	}
+	// Fixed, read-only administrative reads for the assistant. The caller cannot
+	// supply an arbitrary path or query: only these exact paginated shapes.
+	const READ_ROUTES = [
+		/^\/api\/m3u\/accounts\/\?page_size=\d{1,4}$/,
+		/^\/api\/channels\/channels\/\?page_size=\d{1,4}(?:&page=\d{1,4})?$/,
+		/^\/api\/channels\/streams\/\?page_size=\d{1,4}(?:&page=\d{1,4})?$/,
+		/^\/api\/epg\/epgdata\/\?page_size=\d{1,4}(?:&page=\d{1,4})?$/
+	];
+	async function read(route) {
+		const url = new URL(route, origin);
+		const target = url.pathname + url.search;
+		if (url.origin !== origin || !READ_ROUTES.some(pattern => pattern.test(target))) throw fail('Invalid read request.', 400);
+		return (await request(route, { headers: await authHeaders() })).json();
+	}
 	async function connect(body) {
 		if (!body || typeof body !== 'object') throw fail('Enter your Dispatcharr connection details.',400);
 		let candidate, headers;
@@ -326,6 +340,6 @@ export function createDispatcharr({ file, origin = 'http://127.0.0.1:1', fetcher
 		// Keep connected as the configured flag for cached catalogue compatibility.
 		return {connected:Boolean(c.key||c.refresh),origin,authMode:c.key?'api-key':c.refresh?'sign-in':'none',expiresAt:expiry,needsReconnect:expiry!==null&&expiry<=clock()};
 	}
-	return {channels,api,connect,stream,stopStream,recordingApi,recordingFile,catchupSession,origin,status,logoAvailable,noteLogo,verifyLogos,
+	return {channels,api,read,connect,stream,stopStream,recordingApi,recordingFile,catchupSession,origin,status,logoAvailable,noteLogo,verifyLogos,
 		providerLogo:value=>providerLogoUrl(value,providerHosts), providerHosts:()=>new Set(providerHosts)};
 }
