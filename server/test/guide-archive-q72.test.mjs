@@ -122,7 +122,10 @@ test('a corrupt or missing archive file starts empty and never throws', async ()
 	const dir = directory();
 	const bad = path.join(dir, 'bad.json');
 	writeFileSync(bad, 'not json at all', 'utf8');
-	const archive = createGuideArchive({ file: bad, clock: () => Date.now() });
+	// Keep the fixture inside the archive's retention window. A real Date.now()
+	// makes this test expire eight days after the hard-coded programme date.
+	const now = Date.parse('2026-11-21T12:00:00Z');
+	const archive = createGuideArchive({ file: bad, clock: () => now });
 	await archive.ready;
 	assert.equal(archive.size(), 0);
 	const merged = archive.merge([{ Id: 'ch', programmes: [{ Id: 'ch:1', Name: 'A', StartDate: '2026-11-21T10:00:00Z', EndDate: '2026-11-21T11:00:00Z' }] }]);

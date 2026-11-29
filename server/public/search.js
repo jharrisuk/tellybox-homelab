@@ -6,7 +6,7 @@ function element(tag,text,className) { const node=document.createElement(tag);if
 function resultCard(item,discovery) {
 	const name=discovery?item.title:item.Name,link=element('a',undefined,'discover-card');
 	link.href=discovery?'/discover?type='+item.type+'&title='+encodeURIComponent(item.id):'/?item='+encodeURIComponent(item.Id)+'&from=search';
-	if(!discovery)link.addEventListener('click',saveHandoffState);
+	if(!discovery)link.addEventListener('click',()=>{saveHandoffState();armListOrigin();});
 	const poster=element('span',undefined,'discover-poster'),image=element('img');image.alt='';image.loading='lazy';
 	const source=item.Artwork||(discovery?(item.poster?'https://image.tmdb.org/t/p/w342'+item.poster:''):(item.watchId?'/images/'+encodeURIComponent(item.watchId)+'/Primary?width=342':'/images/'+encodeURIComponent(item.Id)+'/Primary?width=342'));
 	const fallback = discovery ? (item.type==='tv'?'TV':'FILM') : item.Type==='Movie'?'FILM':'TV';
@@ -28,6 +28,18 @@ function resultCard(item,discovery) {
 const handoffMarkerKey='tellybox-handoff';
 const handoffStateKey='tellybox-handoff-search';
 const handoffTtl=5*60*1000;
+// Set only when a result card is followed to /?item=... so the home dialog can
+// tell a real Search return apart from a copied link or unknown history. It
+// holds no content data, is bounded, and expires with the handoff.
+const listOriginKey='tellybox-list-origin';
+function armListOrigin(){
+	try{
+		const marker={path:'/search',from:'search',at:Date.now(),expiresAt:Date.now()+handoffTtl};
+		const raw=JSON.stringify(marker);
+		if(raw.length>512)return;
+		sessionStorage.setItem(listOriginKey,raw);
+	}catch{}
+}
 function scrollHost(){return document.scrollingElement||document.documentElement;}
 function saveHandoffState(){
 	try{
@@ -93,7 +105,7 @@ async function section(scope,offset=0,token=generation) {
 		if(response.status===401){location.assign('/login');return;}
 		const data=await response.json();if(!response.ok)throw Error(data.error||'Search is unavailable.');if(token!==generation)return;
 		grid.append(...data.items.map(item=>resultCard(item,scope==='more')));
-		if (['channels','episodes'].includes(scope)) host.hidden = !grid.childElementCount && !data.notice;
+		if (scope==='channels') host.hidden = !grid.childElementCount && !data.notice;
 		status.textContent=data.notice||(grid.childElementCount?'':scope==='available'?'Not in the collection yet. Choose a title below to add it.':scope==='more'?'No other matching titles. Try another name or spelling.':'No matching '+scope+'.');
 		const next=scope!=='more'?offset+60:data.page+1,hasMore=scope!=='more'?next<data.total:next<=data.pages;
 		more.hidden=!hasMore;more.onclick=()=>section(scope,next,token);
@@ -105,7 +117,7 @@ function search() {
 	$('#searchHint').hidden=Boolean(query);
 	for(const button of document.querySelectorAll('#searchTypes button')){button.classList.toggle('active',button.dataset.type===type);button.setAttribute('aria-pressed',String(button.dataset.type===type));}
 	const tasks=[];
-	for(const scope of ['available','channels','episodes','more']){const host=$('#'+(scope+'Section'));host.hidden=!query||(scope==='channels'&&type!=='all')||(scope==='episodes'&&type==='movie');host.querySelector('.discover-grid').replaceChildren();if(!host.hidden)tasks.push(section(scope,0,token));}
+	for(const scope of ['available','channels','more']){const host=$('#'+(scope+'Section'));host.hidden=!query||(scope==='channels'&&type!=='all');host.querySelector('.discover-grid').replaceChildren();if(!host.hidden)tasks.push(section(scope,0,token));}
 	if(restorePending){const saved=restorePending;restorePending=null;Promise.all(tasks).then(()=>restoreHandoff(saved));}
 }
 $('#query').value=query;

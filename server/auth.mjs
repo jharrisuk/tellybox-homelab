@@ -420,7 +420,19 @@ export function installAuth(app, options) {
 		if (!ownerAdmin(req) && !home(req)) return res.status(403).json({ error: 'Activity is available to installation administrators only.' });
 		res.sendFile(path.join(publicDirectory, 'activity.html'));
 	});
-	const activityReader = (req, res, next) => home(req) ? next() : apps.requireAdmin(req, res, next);
+	// The full log uses the same audience as the Activity page: the household
+	// at home, or an installation administrator. `apps.requireAdmin` alone
+	// rejected a remote owner-password session even though ownerAdmin accepts
+	// it for the page and the summary, which left the button working but the
+	// log API returning 403.
+	const activityReader = (req, res, next) => {
+		// A request that carries app credentials is judged by the app role alone,
+		// exactly as before: a viewer token on the LAN must not inherit owner
+		// access just because the socket is local.
+		if (req.get('authorization') || req.get('x-jserver-app')) return apps.requireAdmin(req, res, next);
+		if (ownerAdmin(req) || home(req)) return next();
+		return res.status(403).json({ error: 'Activity is available to installation administrators only.' });
+	};
 	app.get('/api/activity', activityReader, (req, res) => {
 		res.set('Cache-Control', 'no-store');
 		const config = read(passwordPath, null);

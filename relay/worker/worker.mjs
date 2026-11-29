@@ -214,6 +214,11 @@ export function createRelayWorker({
 				if (session.options.subtitleIndex === undefined || session.options.subtitleIndex === null) session.options.subtitleIndex = 1000001;
 			}
 			session.options.onStopped = () => { void stopSession(session, 'producer_stopped'); };
+			// A live input reopen keeps the session alive; only the reported state moves.
+			session.options.onState = state => {
+				if (session.state === 'active' && state === 'reconnecting') session.state = 'reconnecting';
+				else if (session.state === 'reconnecting' && state === 'playing') session.state = 'active';
+			};
 			const player = await effectivePlayers.start(session);
 			session.player = player;
 			session.state = 'active';
@@ -309,6 +314,13 @@ export function createRelayWorker({
 		} catch (error) {
 			if (!res.headersSent) {
 				if (error.code === 'VOD_COMPATIBILITY_REQUIRED') res.setHeader('x-tellybox-compatibility', 'required');
+				// A relayed VOD stall is the same source fault as a direct one. The
+				// worker cannot pick the next candidate, but it can tell the client
+				// to re-prepare; the main server marks the remembered source when
+				// the retry carries sourceSwitch:true.
+				if (session.mode === 'vod' && vodSwitchFailure(error)) {
+					return sendJson(res, 409, { error: 'Trying another source.', code: 'VOD_SOURCE_SWITCH', retry: true, remaining: 1 });
+				}
 				const code = boundedCode(error.code);
 				sendJson(res, error.status || 502, { error: error.status ? boundedMediaError(error) : 'Relay media was interrupted.', code });
 			}
@@ -328,7 +340,7 @@ export function createRelayWorker({
 		if (url.pathname === '/internal/worker/activate') {
 			const session = byLease.get(body.leaseId);
 			if (!session || session.generation !== body.generation) return sendJson(res, 410, { error: 'This relay session has ended.', code: 'RELAY_SESSION_ENDED' });
-			session.state = session.player ? 'active' : session.state;
+			session.state = session.player && session.state !== 'reconnecting' ? 'active' : session.state;
 			return sendJson(res, 200, { activated: true, activatedAt: session.activatedAt || 0, workerId });
 		}
 		if (url.pathname === '/internal/worker/replace') {
@@ -348,6 +360,14 @@ export function createRelayWorker({
 			return sendJson(res, 200, { stopped: true, workerId });
 		}
 		return sendJson(res, 404, { error: 'Not found.' });
+	}
+	const VOD_SWITCH_CODES = new Set(['VOD_PRODUCER_STALL', 'VOD_ENCODER_EXIT', 'VOD_SEGMENT_MISSING']);
+	const VOD_SWITCH_CATEGORIES = new Set(['input_open', 'http_status', 'timeout', 'invalid_data', 'unsupported_codec', 'decoder_error', 'conversion_failed']);
+	function vodSwitchFailure(error) {
+		const code = String(error?.code || '');
+		if (VOD_SWITCH_CODES.has(code) || /^VOD_ENCODER_/i.test(code)) return true;
+		const category = String(error?.category || error?.failureCategory || error?.failure?.category || '').toLowerCase();
+		return VOD_SWITCH_CATEGORIES.has(category);
 	}
 	function mediaServer() {
 		return http.createServer((req, res) => {

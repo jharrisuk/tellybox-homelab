@@ -7,13 +7,17 @@ import { downloadOptions, downloadQuality } from './download-options.mjs';
 import { createDownloadLimit, downloadOwner } from './download-limit.mjs';
 import { createServerHealth } from './server-health.mjs';
 import { orderedEpisodes, followingEpisode } from './episode-order.mjs';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { installAuth } from './auth.mjs';
+import { installAgent } from './agent-gateway.mjs';
+import { createAgentClient } from './agent-client.mjs';
+import { installAgentMcp } from './agent-mcp.mjs';
+import { createAgentTools } from './agent-tools.mjs';
 import { createActivity } from './activity.mjs';
 import { remoteAccessStatus } from './tunnel.mjs';
 import { issueCastTicket, validCastTicket, castPath } from './cast.mjs';
@@ -43,6 +47,7 @@ import { subtitleChoice, englishSubtitle } from './subtitle-choice.mjs';
 import { createSubtitleLookup, downloadedSubtitleIndex } from './subtitle-lookup.mjs';
 import { createDispatcharr, findChannelForArtwork, channelLogoUrl } from './dispatcharr.mjs';
 import { createDispatcharrGuide, channelView } from './dispatcharr-guide.mjs';
+import { installXmltvGuide } from './guide-xmltv.mjs';
 import { createSportListings, londonDayKey } from './sport-listings.mjs';
 import { createLiveSportOntv, KNOWN_SPORTS, mergeSportRails, applySportSettings } from './livesportontv.mjs';
 import { createSportSettings } from './sport-settings.mjs';
@@ -54,15 +59,15 @@ import { createDirectSessionCleanup } from './direct-session.mjs';
 import { sanitizeCapabilities } from './capabilities.mjs';
 import { createUsbExport, installUsbExport, adminAllowed } from './usb-export.mjs';
 import { createUsbHelperClient } from './usb-helper-client.mjs';
-import { createVodLibrary, providerLabel, selectProvider } from './vod-library.mjs';
+import { createVodLibrary, createVodSourceFailures, loadVodSourceCandidates, providerLabel, shouldFailoverVod, startVodSources, vodSourceKey } from './vod-library.mjs';
 import { createVodMetadata } from './vod-metadata.mjs';
 import { buildHomeFeed, homeVisibleItems, seriesResumeTarget, viewerHomeContext } from './home-feed.mjs';
-import { createHomeContinue } from './home-continue.mjs';
+import { createHomeContinue, CONTINUE_MAX_AGE_DAYS } from './home-continue.mjs';
 import { createCatalogueSnapshot, createHomeEpisodeLookup, parseAnchors, parseSeriesIds, REQUEST_TIMEOUT_MS, untilDeadline } from './home-episodes.mjs';
 import { createTrendingPreload } from './trending-preload.mjs';
 import { createCacheJobs } from './cache-jobs.mjs';
 import { createOwnerSession } from './owner-session.mjs';
-import { installQbittorrentRoutes } from './qbittorrent.mjs';
+import { createQbittorrent, installQbittorrentRoutes } from './qbittorrent.mjs';
 import { rankSimilarCandidates, similarLimit, similarView } from './similar-titles.mjs';
 import { trailerView } from './trailers.mjs';
 import { createNonstopMetadata } from './nonstop-metadata.mjs';
@@ -331,6 +336,20 @@ app.get('/api/maintenance', (req, res) => {
 	res.set('Cache-Control', 'no-store');
 	res.json({ ...maintenance.read(), message: MAINTENANCE_MESSAGE });
 });
+// Dispatcharr pulls this XMLTV feed as an EPG source without a viewer session,
+// so it is registered before the auth gate. The route is LAN-only (local entry
+// port, private peer address, no forwarded headers) and, when GUIDE_TOKEN is
+// set, also requires ?token=…; it carries no credentials or stream URLs. It
+// also survives maintenance on purpose: an EPG source must keep refreshing
+// while the viewer UI is closed.
+installXmltvGuide(app, { guide: dispatcharrGuide, channels: () => dispatcharr.channels(), localPort: Number(process.env.PORT || 8082), token: process.env.GUIDE_TOKEN || '' });
+let agentTools = null;
+installAgentMcp(app, {
+	token: process.env.AGENT_TOOL_TOKEN || '',
+	resolve: () => agentTools,
+	version: serverRelease.version,
+	audit: (event, meta) => activity.record(event, { ip: 'agent', browser: 'opencode' }, meta || {})
+});
 const auth = installAuth(app, {
 	installationCapabilities: {...features,managedInstallation:process.env.HOMELAB==='1',publicOrigin:process.env.PUBLIC_ORIGIN||'',assetCdnOrigin:artworkCdnOrigin||assetCdnOrigin||''},
 	audit: activity,
@@ -360,7 +379,7 @@ const auth = installAuth(app, {
 // blocked). Only an admin app, or an owner session away from the local entry,
 // bypasses maintenance. The local settings surface stays usable so the switch
 // can always be reached, along with the static assets it needs.
-const LOCAL_ADMIN_SURFACE = /^\/(?:settings|people|apps|login|api\/maintenance|api\/auth|api\/apps|api\/people)(?:\/|$)/;
+const LOCAL_ADMIN_SURFACE = /^\/(?:settings|people|apps|login|agent(?:\.html)?|api\/maintenance|api\/auth|api\/apps|api\/people|api\/agent)(?:\/|$)/;
 const STATIC_ASSET = /\.(?:js|css|png|webp|svg|ico|woff2?)$/i;
 app.use(maintenance.middleware({
 	classify: req => (auth.isLocal(req) || auth.isHome(req)) ? 'local' : 'remote',
@@ -395,6 +414,22 @@ app.post('/api/maintenance', (req, res) => {
 		}
 	}
 	res.json({ ...state, message: MAINTENANCE_MESSAGE });
+});
+
+// Optional OpenCode assistant. The page and API sit behind the existing auth
+// gate and the maintenance middleware above. OpenCode itself is never
+// published: it listens on loopback or the private compose network only.
+installAgent(app, {
+	directory: process.env.AUTH_DIR || path.join(root, 'auth-data'),
+	publicDirectory: path.join(root, 'public'),
+	publicOrigin: process.env.PUBLIC_ORIGIN || '',
+	workspace: process.env.AGENT_WORKSPACE || '/srv/tellybox-agent/workspace',
+	envDisabled: process.env.AGENT_ENABLED === '0',
+	client: createAgentClient({
+		url: process.env.AGENT_URL || 'http://127.0.0.1:49374',
+		password: process.env.AGENT_PASSWORD || ''
+	}),
+	fullFamily: false
 });
 
 app.use((req, res, next) => {
@@ -542,6 +577,53 @@ async function discoveryLibrary(genres) {
 const seerr=installSeerr(app, { configPath: path.join(path.dirname(configPath), 'seerr.json'), audit: activity.record, enrich:async items=>vodLibrary.availability(await insights.enrich(items)), library:discoveryLibrary,
 	discoverBusy: () => backgroundBusy(),
 	discoverCachePath: path.join(process.env.CATALOGUE_CACHE_DIR || process.env.AUTH_DIR || path.join(root,'auth-data'),'discover-public-cache.json') });
+// The typed read surface is created after Seerr and Dispatcharr exist. The MCP
+// door above resolves it lazily, so the route can be registered before the auth
+// gate without exposing anything to a browser.
+const agentAuthDirectory = process.env.AUTH_DIR || path.join(root, 'auth-data');
+agentTools = createAgentTools({
+	version: serverRelease.version,
+	authDirectory: agentAuthDirectory,
+	jelly,
+	seerr,
+	seerrConfigured: existsSync(path.join(path.dirname(configPath), 'seerr.json')),
+	seerrFile: path.join(path.dirname(configPath), 'seerr.json'),
+	activity,
+	uploadLimit,
+	relayStatus: async () => remoteAccessStatus(process.env.PUBLIC_ORIGIN || '', process.env.QUICK_TUNNEL_METRICS || 'http://quick-tunnel:2000'),
+	qbittorrent: createQbittorrent({ file: path.join(agentAuthDirectory, 'qbittorrent.json') }),
+	dispatcharr,
+	arrFile: process.env.AGENT_ARR_FILE || path.join(agentAuthDirectory, 'arr.json'),
+	insightsFile: process.env.AGENT_INSIGHTS_FILE || path.join(path.dirname(configPath), 'insights.json'),
+	mediaRoot: process.env.AGENT_MEDIA_ROOT || '/media',
+	downloadRoot: process.env.AGENT_DOWNLOAD_ROOT || '',
+	backupRoot: process.env.AGENT_BACKUP_ROOT || '',
+	logFiles: {
+		tellybox: process.env.AGENT_LOG_TELLYBOX || '',
+		jellyfin: process.env.AGENT_LOG_JELLYFIN || '',
+		dispatcharr: process.env.AGENT_LOG_DISPATCHARR || '',
+		qbittorrent: process.env.AGENT_LOG_QBITTORRENT || '',
+		sonarr: process.env.AGENT_LOG_SONARR || '',
+		radarr: process.env.AGENT_LOG_RADARR || '',
+		prowlarr: process.env.AGENT_LOG_PROWLARR || '',
+		bazarr: process.env.AGENT_LOG_BAZARR || ''
+	},
+	audit: (tool, meta) => activity.record('agent_tool', { ip: 'agent', browser: 'opencode' }, {
+		tool,
+		rows: meta?.rows,
+		configured: meta?.configured,
+		...(meta?.write === true ? { write: true } : {}),
+		...(meta?.preview === true ? { preview: true } : {}),
+		...(typeof meta?.action === 'string' ? { action: meta.action } : {}),
+		...(typeof meta?.hash === 'string' ? { hash: meta.hash } : {}),
+		...(typeof meta?.name === 'string' ? { name: meta.name } : {}),
+		...(typeof meta?.mediaType === 'string' ? { mediaType: meta.mediaType } : {}),
+		...(Number.isSafeInteger(meta?.mediaId) ? { mediaId: meta.mediaId } : {}),
+		...(Array.isArray(meta?.seasons) ? { seasons: meta.seasons } : {}),
+		...(typeof meta?.created === 'boolean' ? { created: meta.created } : {}),
+		...(Number.isSafeInteger(meta?.mbps) ? { mbps: meta.mbps } : {})
+	})
+});
 app.get('/api/coming-soon', async (req, res) => {
 	res.set('Cache-Control', 'no-store');
 	const upcoming = await insights.upcoming();
@@ -830,13 +912,27 @@ const vodLibrary=createVodLibrary({dispatcharr,metadata:vodMetadata,file:path.jo
 // plus VOD-only episodes) and only a library miss costs one scoped ParentId
 // query. Upstream calls share one process-wide admission cap.
 const homeEpisodeLookup=createHomeEpisodeLookup({jelly,userId:()=>connection().userId,library:vodLibrary});
+// Continue drops an unfinished title once it has not been resumed for this many
+// days. The owner default lives in home-continue.mjs; CONTINUE_MAX_AGE_DAYS can
+// override it, 0 disables the age rule, and any other value is clamped to
+// 1-365 so a typo cannot silently empty or freeze the rail.
+function continueMaxAgeDays(value=process.env.CONTINUE_MAX_AGE_DAYS){
+	if(value===undefined||value===null||value==='')return CONTINUE_MAX_AGE_DAYS;
+	const days=Number(value);
+	// A typo keeps the owner default instead of silently disabling the rule.
+	if(!Number.isFinite(days))return CONTINUE_MAX_AGE_DAYS;
+	if(days===0)return 0;
+	return Math.max(1,Math.min(365,Math.round(days)));
+}
+const continueAgeDays=continueMaxAgeDays();
 // Exact unfinished episodes for Continue watching. It reuses the same bounded
 // per-series lookup, shared admission and one deadline as the episode rail;
 // it never enumerates the episode library.
 // The single-item reader is admitted by the shared process-wide gate inside
 // home-continue.mjs. Do NOT pre-wrap it in untilDeadline: the active slot must
 // stay held until the real upstream settles, not until the caller's deadline.
-const homeContinue=createHomeContinue({lookup:homeEpisodeLookup, resolve:(id)=>vodLibrary.item(id)});
+const homeContinue=createHomeContinue({lookup:homeEpisodeLookup, resolve:(id)=>vodLibrary.item(id),
+	maxAgeDays:continueAgeDays});
 // Remote visibility needs the catalogue, not one full merge per request. The
 // snapshot holds catalogue data only; each viewer's allowance is still checked
 // per request and per episode below.
@@ -1111,7 +1207,8 @@ async function serveDeferredHome(req, res, { body, shared, memoKey }) {
 		const scope = homeViewerScope(req, body, { catalogue, shared });
 		const build = items => buildHomeFeed({ items, taste: body.taste, favourites: body.favourites,
 			watched: scope.watched, progress: scope.progress, history: scope.history,
-			continueWatched: scope.context.watched, episodeContinue: [], episodeSeriesIds: [], continueUpdated: {} });
+			continueWatched: scope.context.watched, continueMaxAgeDays: continueAgeDays,
+			episodeContinue: [], episodeSeriesIds: [], continueUpdated: {} });
 		const result = await buildPlayableHomeFeed({ items: scope.context.items, build, timing, pass: 1,
 			deadlineMs: Math.min(HOME_FEED_DEADLINE_MS, homeDeadline - Date.now()) });
 		mark('feedMs');
@@ -1203,7 +1300,7 @@ app.post('/api/web/home', async (req, res) => {
 			return value;
 		});
 		const provisionalBuild = items => buildHomeFeed({ items, taste: body.taste, favourites: body.favourites, watched, progress, history,
-			continueWatched: context.watched,
+			continueWatched: context.watched, continueMaxAgeDays: continueAgeDays,
 			episodeContinue: [], episodeSeriesIds: [], continueUpdated: {} });
 		const [provisional, continueWatching] = await Promise.all([
 			buildPlayableHomeFeed({ items: context.items, build: provisionalBuild, timing, pass: 1,
@@ -1215,7 +1312,7 @@ app.post('/api/web/home', async (req, res) => {
 		// attempted above are not waited on again; the cached-state refresh inside
 		// the builder keeps any series Continue just proved available.
 		const build = items => buildHomeFeed({ items, taste: body.taste, favourites: body.favourites, watched, progress, history,
-			continueWatched: context.watched,
+			continueWatched: context.watched, continueMaxAgeDays: continueAgeDays,
 			episodeContinue: continueWatching.episodes, episodeSeriesIds: continueWatching.seriesIds,
 			continueUpdated: continueWatching.updates });
 		const result = await buildPlayableHomeFeed({ items: context.items, build, timing, pass: 2,
@@ -1316,7 +1413,7 @@ app.post('/api/web/home/continue', async (req, res) => {
 		// Only the Continue row: this route never verifies or returns other rails.
 		const feed = buildHomeFeed({ items: scope.context.items, taste: body.taste, favourites: body.favourites,
 			watched: scope.watched, progress: scope.progress, history: scope.history,
-			continueWatched: scope.context.watched,
+			continueWatched: scope.context.watched, continueMaxAgeDays: continueAgeDays,
 			episodeContinue: continueWatching.episodes, episodeSeriesIds: continueWatching.seriesIds,
 			continueUpdated: continueWatching.updates });
 		const row = homeContinueRow(feed);
@@ -1783,6 +1880,7 @@ app.get('/api/web/tmdb-art/:type/:id/:kind',async(req,res)=>{
 	return sendTmdbArtwork(res,type,id,kind);
 });
 const vodSources=new Map();
+const vodSourceFailures=createVodSourceFailures();
 const providerLabels=new Map();
 const PROVIDER_LOOKUP_TIMEOUT_MS = 2500;
 async function providerRecords(raw) {
@@ -1807,24 +1905,19 @@ async function providerNameFor(id) {
 	if(providerLabels.size>500)providerLabels.delete(providerLabels.keys().next().value);
 	return value;
 }
-async function vodSource(id) {
+async function vodSourceCandidates(id) {
 	const hit=vodSources.get(id);if(hit&&Date.now()-hit.time<300000)return hit.value;
 	const raw=await vodLibrary.raw(id);
 	if(!['Movie','Episode'].includes(raw.type))throw Object.assign(Error('Choose a film or episode to play.'),{status:400});
-	let account,streamId,provider='Dispatcharr';
-	// Provider lookup is a display/route hint only. A provider API failure must
-	// never prevent playback through the existing Dispatcharr UUID route.
-	try{
-		const records=await providerRecords(raw);
-		const chosen=selectProvider(records);
-		if(chosen){
-			provider=providerLabel([chosen])||provider;
-			if(raw.type==='Movie'){account=Number(chosen.m3u_account?.id);streamId=chosen.stream_id;}
-		}
-	}catch{}
-	const value={type:raw.type==='Movie'?'movie':'episode',uuid:raw.data.uuid,account,streamId,provider};
+	const value=await loadVodSourceCandidates(raw,providerRecords);
 	vodSources.set(id,{time:Date.now(),value});if(vodSources.size>200)vodSources.delete(vodSources.keys().next().value);
 	return value;
+}
+async function vodSource(id) {
+	// Keep the historical single-source contract: the highest-priority provider
+	// candidate, or the account-less UUID route when no provider is known.
+	const candidates=await vodSourceCandidates(id);
+	return candidates[0];
 }
 
 app.get('/api/status', (req, res) => {
@@ -2609,6 +2702,14 @@ async function prepareVod(req,res,sessionId) {
 	// default, which is also what the worker/player clamp to.
 	const quality=normalizeRelayQuality(recorded?'recording':'vod',req.body.quality);
 	const capabilities=req.body.capabilities===undefined?undefined:sanitizeCapabilities(req.body.capabilities);
+	const position=Math.max(0,Number(req.body.position)||0),failoverKey={owner:req.jserverOwner,itemId:req.body.id};
+	const sourceSwitch=req.body.sourceSwitch===true;
+	// A source-switch retry marks the exact source the last session used, even
+	// when that session was relayed and the main media route never saw the
+	// failure. A fresh play (not a retry) starts the order again; a resume keeps
+	// the sources already proven dead.
+	if(sourceSwitch)vodSourceFailures.markLast(failoverKey.owner,failoverKey.itemId);
+	else if(req.body.position===undefined||position===0)vodSourceFailures.reset(failoverKey.owner,failoverKey.itemId);
 	const item=recorded?await recordings.item(req.body.id):await vodLibrary.item(req.body.id);
 	if(item?.Source==='local'&&(item.IsMissing===true||(item.Type==='Series'&&Number(item.ChildCount)===0)))return res.status(409).json({error:'This local copy is not currently playable.'});
 	if(item?.Type==='Series'){
@@ -2618,16 +2719,36 @@ async function prepareVod(req,res,sessionId) {
 		if(availability.states.get(item.Id)!=='available')return res.status(409).json({error:'No playable episodes are available for this series yet.'});
 	}
 	if(recorded&&!item?.Playable)return res.status(409).json({error:'This recording is not ready to play yet. It will appear as ready when Dispatcharr finishes saving it.'});
-	const source=recorded?{type:'recording',id:item.RecordingId,provider:'Dispatcharr recording'}:await vodSource(req.body.id);
+	const candidates=recorded?[{type:'recording',id:item.RecordingId,provider:'Dispatcharr recording'}]:await vodSourceCandidates(req.body.id);
+	const sources=recorded?candidates:vodSourceFailures.filter(failoverKey.owner,failoverKey.itemId,candidates);
+	if(!sources.length)return res.status(409).json({error:'No other source is available for this title.',code:'VOD_SOURCES_EXHAUSTED',retry:false,position:Math.round(position/1000)});
+	let source=sources[0];
 	const lookupAvailable=!recorded&&(await subtitleLookup.status()).enabled;
 	if(features.relayMedia){
 		if(relayClientUnsupported(req))throw Object.assign(Error('This app version cannot use relay media. Update the app; main media was not used as a fallback.'),{status:409,code:'RELAY_CLIENT_UNSUPPORTED'});
-		const position=Math.max(0,Number(req.body.position)||0);
-		let relay=await relayMediaService.prepare({session:{id:sessionId},viewer:req.jserverViewer,itemId:req.body.id,mode:recorded?'recording':'vod',
-			params:recorded?{recordingId:item.RecordingId,compatibility:Boolean(req.body.compatibility)}:{type:source.type,uuid:source.uuid,account:source.account,streamId:source.streamId,provider:source.provider,
-				textSubtitles:req.body.textSubtitles===true,preferEnglishSubtitles:req.body.preferEnglishSubtitles===true,compatibility:Boolean(req.body.compatibility)},
-			quality,audioIndex:req.body.audioIndex,subtitleIndex:req.body.subtitleIndex,position,local:auth.isLocal(req),share:Boolean(req.jserverShare),
-			capabilities,onRelease:(id,detail)=>{sessionLimits.release(id);}});
+		let relay=null,relaySource=source;
+		// Fail over across the ordered provider candidates like the direct path.
+		// Only provider/input failures advance; compatibility, capability, auth and
+		// cancellation errors propagate. A started lease becomes the session.
+		for(let index=0;index<sources.length;index++){
+			source=sources[index];
+			// The relay worker keeps its historical source shape for this iteration:
+			// episode account/stream pinning belongs to the direct failover path only.
+			relaySource=!recorded&&item.Type==='Episode'?{type:source.type,uuid:source.uuid,provider:source.provider}:source;
+			try{
+				relay=await relayMediaService.prepare({session:{id:sessionId},viewer:req.jserverViewer,itemId:req.body.id,mode:recorded?'recording':'vod',
+					params:recorded?{recordingId:item.RecordingId,compatibility:Boolean(req.body.compatibility)}:{type:relaySource.type,uuid:relaySource.uuid,account:relaySource.account,streamId:relaySource.streamId,provider:relaySource.provider,
+						textSubtitles:req.body.textSubtitles===true,preferEnglishSubtitles:req.body.preferEnglishSubtitles===true,compatibility:Boolean(req.body.compatibility)},
+					quality,audioIndex:req.body.audioIndex,subtitleIndex:req.body.subtitleIndex,position,local:auth.isLocal(req),share:Boolean(req.jserverShare),
+					capabilities,onRelease:(id,detail)=>{sessionLimits.release(id);}});
+				break;
+			}catch(error){
+				// manager.prepare settles and stops a failed lease itself; there is no
+				// started lease to clean up here.
+				relay=null;
+				if(index===sources.length-1||!shouldFailoverVod(error))throw error;
+			}
+		}
 		if(!auth.validOwner(req.jserverOwner)||res.destroyed){await relayMediaService.stop(relay.leaseId,{acknowledged:false,reason:'owner_race'});return res.sendStatus(req.jserverShare?410:401);}
 		// Only look up an external subtitle when the worker's own probe found no
 		// embedded English track. Explicit external selection always wins.
@@ -2640,8 +2761,9 @@ async function prepareVod(req,res,sessionId) {
 				catch{/* Keep the embedded/no-subtitle session rather than fail video. */}
 			}
 		}
-		const session={id:sessionId,admin:isAdmin(req),itemId:item.Id,owner:req.jserverOwner,updated:Date.now(),position,kind:'hls',playMethod:relay.method||'Relay',relayLeaseId:relay.leaseId,relayWorkerId:relay.workerId,vod:true,mediaRoute:'relay',routeSource:'lease',resource:'',
-			relaySessionUrl:relay.url,relayMode:recorded?'recording':'vod',relayParams:recorded?{recordingId:item.RecordingId,compatibility:Boolean(req.body.compatibility)}:{type:source.type,uuid:source.uuid,account:source.account,streamId:source.streamId,provider:source.provider,compatibility:Boolean(req.body.compatibility)},relayQuality:quality,relayCapabilities:capabilities};
+		vodSourceFailures.remember(failoverKey.owner,failoverKey.itemId,source);
+		const session={id:sessionId,admin:isAdmin(req),itemId:item.Id,owner:req.jserverOwner,updated:Date.now(),position,positionMs:position,kind:'hls',playMethod:relay.method||'Relay',relayLeaseId:relay.leaseId,relayWorkerId:relay.workerId,vod:true,mediaRoute:'relay',routeSource:'lease',resource:'',
+			relaySessionUrl:relay.url,relayMode:recorded?'recording':'vod',relayParams:recorded?{recordingId:item.RecordingId,compatibility:Boolean(req.body.compatibility)}:{type:relaySource.type,uuid:relaySource.uuid,account:relaySource.account,streamId:relaySource.streamId,provider:relaySource.provider,compatibility:Boolean(req.body.compatibility)},relayQuality:quality,relayCapabilities:capabilities};
 		const conversionReason=relayConversionReason(relay.method||'Relay',{recording:recorded});
 		if(req.jserverShare){session.shareToken=req.jserverShareToken;session.shareExpires=req.jserverShare.expires;}
 		session.viewer=req.jserverViewer;sessions.set(session.id,session);activity.begin(session.id,req.jserverViewer,item,{purpose:'watch'});
@@ -2651,11 +2773,19 @@ async function prepareVod(req,res,sessionId) {
 			videoCodec:relay.videoCodec||'',audioCodec:relay.audioCodec||'aac',
 			provider:source.provider,mediaRoute:'relay',routeSource:'lease',workerId:relay.workerId,position,quality,conversionReason});
 	}
-	const direct=await vodPlayer.start(source,{textSubtitles:req.body.textSubtitles===true,quality,audioIndex:req.body.audioIndex,subtitleIndex:req.body.subtitleIndex,preferEnglishSubtitles:req.body.preferEnglishSubtitles,
+	const directOptions=candidate=>({textSubtitles:req.body.textSubtitles===true,quality,audioIndex:req.body.audioIndex,subtitleIndex:req.body.subtitleIndex,preferEnglishSubtitles:req.body.preferEnglishSubtitles,
 		capabilities,compatibility:Boolean(req.body.compatibility),
-		...(lookupAvailable?{lookupSubtitles:duration=>lookupEnglish(item,{fingerprint:source.uuid,duration})}:{})});
+		...(lookupAvailable?{lookupSubtitles:duration=>lookupEnglish(item,{fingerprint:candidate.uuid,duration})}:{})});
+	const started=await startVodSources(sources,candidate=>vodPlayer.start(candidate,directOptions(candidate)));
+	const direct=started.direct;
+	source=started.source;
 	if(!auth.validOwner(req.jserverOwner)||res.destroyed){await direct.stop();return res.sendStatus(401);}
-	const session={id:sessionId,admin:isAdmin(req),itemId:item.Id,owner:req.jserverOwner,updated:Date.now(),position:0,kind:'hls',playMethod:direct.method||'Transcode',direct,vod:true,quality,resource:Buffer.from('index.m3u8').toString('base64url')};
+	const session={id:sessionId,admin:isAdmin(req),itemId:item.Id,owner:req.jserverOwner,updated:Date.now(),position,positionMs:position,kind:'hls',playMethod:direct.method||'Transcode',direct,vod:true,quality,resource:Buffer.from('index.m3u8').toString('base64url')};
+	if(!recorded){
+		session.vodSourceKey=vodSourceKey(source);
+		session.vodSourceKeys=sources.map(vodSourceKey);
+		vodSourceFailures.remember(failoverKey.owner,failoverKey.itemId,source);
+	}
 	session.captionSources=direct.captionSources;
 	for(const track of direct.subtitles)if(session.captionSources?.has(track.index))track.url=directStreamLink(session,Buffer.from(`subtitle-${track.index}.vtt`).toString('base64url'));
 	session.viewer=req.jserverViewer;sessions.set(session.id,session);activity.begin(session.id,req.jserverViewer,item,{purpose:'watch'});
@@ -2793,6 +2923,14 @@ export function directStreamLink(session,resource,ticket='') {
 // Client-visible media errors are JSON, bounded and free of provider URLs,
 // credentials and local internals. The player already produces user-safe text;
 // this is a final guard for any other terminal error on the media route.
+// The failover metadata is seconds on the wire. /api/play receives
+// milliseconds (both clients) and stores positionMs; every authenticated
+// heartbeat stores seconds. Prefer the heartbeat value once it exists.
+function vodFailoverPosition(session) {
+	const seconds=Number(session?.positionSeconds);
+	if(Number.isFinite(seconds)&&seconds>=0)return Math.round(seconds);
+	return Math.round(Math.max(0,Number(session?.positionMs??session?.position)||0)/1000);
+}
 function boundedMediaError(error) {
 	const text=String(error?.message||'The stream was interrupted. Please try again.')
 		.replace(/\bhttps?:\/\/\S+/gi,'[url]')
@@ -2812,6 +2950,20 @@ async function proxyDirectStream(req,res,session,ticket) {
 			return res.status(409).type('text/plain').send('Compatibility playback is required.');
 		}
 		if(error.code==='ENOENT')throw Object.assign(Error('This TV segment has expired.'),{status:410});
+		// A provider/encoder failure after playback started is a source fault, not
+		// a client fault. Release this screen and let the app retry the same title
+		// farther down the ordered candidate list. Compatibility, auth/owner,
+		// cancellation and client capability failures are never marked.
+		if(session.vod===true&&session.vodSourceKey&&shouldFailoverVod(error)){
+			const position=vodFailoverPosition(session);
+			const keys=Array.isArray(session.vodSourceKeys)?session.vodSourceKeys:[];
+			const attempt=vodSourceFailures.markKey(session.owner,session.itemId,session.vodSourceKey);
+			const remaining=keys.filter(key=>!vodSourceFailures.hasKey(session.owner,session.itemId,key)).length;
+			await stop(session).catch(()=>{});
+			res.set('Cache-Control','no-store');
+			if(!remaining)return res.status(409).json({error:'No other source is available for this title.',code:'VOD_SOURCES_EXHAUSTED',retry:false,position});
+			return res.status(409).json({error:'Trying another source.',code:'VOD_SOURCE_SWITCH',retry:true,position,attempt,remaining});
+		}
 		if(error.status&&error.code){
 			res.set('Cache-Control','no-store');
 			return res.status(error.status).json({error:boundedMediaError(error),code:String(error.code).slice(0,80)});
@@ -2936,7 +3088,7 @@ async function updateSession(req, res) {
 	if (session.stopping) { await session.stopping; return res.sendStatus(204); }
 	if(req.body.action!=='stop'){remoteControls.guard(session.viewer,session);accountLimits.guard(session.viewer,Boolean(session.download));}
 	session.updated = Date.now();
-	if (Number.isFinite(req.body.position)) session.position = Math.max(0, req.body.position);
+	if (Number.isFinite(req.body.position)) { session.position = Math.max(0, req.body.position); session.positionSeconds = session.position; }
 	session.direct?.touch?.(Boolean(req.body.paused));
 	// Stop always wins. It must not touch the screen reservation (which may have
 	// expired or moved while the session was open). stop() aborts controllers and
@@ -2961,6 +3113,13 @@ async function updateSession(req, res) {
 	if (session.viewer && req.jserverViewer?.appMarkers) session.viewer.appMarkers = req.jserverViewer.appMarkers;
 	activity.update(session.id, { position: session.position, heartbeat: true, ...(req.jserverViewer?.client ? { client: req.jserverViewer.client } : {}), ...(req.jserverViewer?.appMarkers ? { appMarkers: req.jserverViewer.appMarkers } : {}), rate: req.body.rate, state: req.body.buffering ? 'buffering' : req.body.paused ? 'paused' : 'playing', ...(fallback ? { localFallback: fallback } : {}) });
 	if (['start', 'progress'].includes(req.body.action)) await report(session, req.body.action, req.body);
+	// A relay reconnect is a normal heartbeat, not an error. The worker reports
+	// it through the lease so the player can show its overlay without ending the
+	// session. 204 remains the normal response for every other session.
+	if (session.relayLeaseId) {
+		const lease = relayMediaService.status().leases?.find(item => item.leaseId === session.relayLeaseId);
+		if (lease?.resourceState === 'reconnecting') return res.status(200).json({ state: 'reconnecting', message: 'Reconnecting...' });
+	}
 	res.sendStatus(204);
 }
 
@@ -3123,4 +3282,4 @@ if (process.env.NODE_ENV !== 'test') {
 	app.listen(Number(process.env.PORT || 8082), '0.0.0.0', () => console.log(`jServer local entry on port ${process.env.PORT || 8082}`));
 	app.listen(Number(process.env.REMOTE_PORT || 8083), '0.0.0.0', () => console.log(`jServer password-protected entry on port ${process.env.REMOTE_PORT || 8083}`));
 }
-export { app };
+export { app, vodSourceCandidates };

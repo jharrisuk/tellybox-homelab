@@ -242,6 +242,13 @@ export function vodPreset(value=process.env.TELLYBOX_VOD_PRESET){return VOD_PRES
 // selected subtitle and quality ceiling all prove the combination safe;
 // otherwise the player falls closed to the existing libx264 transcode.
 export function vodCopyEnabled(value=process.env.TELLYBOX_VOD_COPY){return value!=='0';}
+// No-progress budget for a direct VOD segment wait. A producer that keeps
+// completing segments extends the wait; only a silent producer is failed.
+// Clamped so a deploy cannot make the client wait forever or fail a slow open.
+export function vodStallMs(value=process.env.TELLYBOX_VOD_STALL_MS){
+	const text=value===undefined||value===null?'':String(value).trim(),ms=Number(text);
+	return text&&Number.isFinite(ms)?Math.max(10000,Math.min(60000,ms)):15000;
+}
 // Containers whose stream can be remuxed into the MPEG-TS HLS segments the
 // player already serves. AVI is deliberately absent: its timestamp/bitstream
 // behavior is not proven for copy.
@@ -1380,14 +1387,15 @@ export function createVodPlayer({open,close=async()=>{},maxSessions=3,cacheBytes
 				if(!inWindow||!alive)await runEncode(n);
 				// The wait is bounded by no-progress, not by a fixed total: a slow
 				// but progressing producer (below 1x on a busy worker) can
-				// legitimately take longer than 45 s to reach a mid-window segment,
-				// and an in-flight read is client activity for the no-read
-				// watchdog. Stalls only when 45 s pass with no completed segment,
-				// capped in total so a near-dead producer cannot hold the read.
-				const hardDeadline=Date.now()+240000;
+				// legitimately take longer than one budget to reach a mid-window
+				// segment, and an in-flight read is client activity for the
+				// no-read watchdog. A silent producer fails after the configured
+				// stall budget; completed segments keep extending the wait, capped
+				// in total so a near-dead producer cannot hold the read.
+				const stallMs=vodStallMs(),hardDeadline=Date.now()+240000;
 				// A retry shares the original read's budget so a second provider
 				// failure cannot hold the client past its media timeout.
-				const waitBudget=retried?Math.min(45000,Math.max(10000,60000-(Date.now()-requestStart))):45000;
+				const waitBudget=retried?Math.min(stallMs,Math.max(10000,60000-(Date.now()-requestStart))):stallMs;
 				let deadline=Date.now()+waitBudget,ticks=0;
 				// Current-generation terminal state only. A close callback from an
 				// older child returns early, and a new spawn resets these fields, so
