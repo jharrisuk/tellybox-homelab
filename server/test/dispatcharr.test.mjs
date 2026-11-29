@@ -11,6 +11,19 @@ const origin='http://dispatch.test:9191', a='11111111-1111-1111-1111-11111111111
 const channels=[{id:a,name:'BBC',number:'1',epgId:'bbc',nonstop:false},{id:b,name:'24/7 Show',number:'1000',epgId:'loop',nonstop:true}];
 const now=Date.parse('2026-10-22T18:00:00Z');
 const xml=text=>new Response(text).body;
+test('the admin read allowlist accepts the M3U account route and rejects the old SPA path',async t=>{
+	const dir=mkdtempSync(path.join(os.tmpdir(),'dispatch-read-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+	writeFileSync(path.join(dir,'dispatcharr.json'),JSON.stringify({key:'test-key'}));
+	const calls=[];
+	const client=createDispatcharr({file:path.join(dir,'dispatcharr.json'),origin,fetcher:async url=>{
+		calls.push(String(url));
+		return Response.json({results:[]});
+	}});
+	await client.read('/api/m3u/accounts/?page_size=200');
+	assert.deepEqual(calls,[origin+'/api/m3u/accounts/?page_size=200']);
+	await assert.rejects(client.read('/api/accounts/accounts/?page_size=200'),error=>error.status===400);
+	assert.equal(calls.length,1);
+});
 test('channel browsing serves stale metadata immediately, coalesces refreshes and survives a restart', {timeout:2000}, async t=>{
 	const dir=mkdtempSync(path.join(os.tmpdir(),'channel-cache-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
 	const file=path.join(dir,'config.json');let time=now,calls=0,release;

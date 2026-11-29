@@ -214,6 +214,9 @@ test('a native media failure asks the owned-session heartbeat before showing a g
 	fixture.state.session = 'native-session';
 	fixture.context.__setGeneration(6);
 	const pending = fixture.context.playbackFailed('This browser could not play the stream. Try compatibility mode below.');
+	// playbackFailed now checks the source-switch path before writing the
+	// heartbeat status; let that microtask settle before reading the DOM.
+	await new Promise(resolve => setImmediate(resolve));
 	assert.equal(fixture.nodes.get('#playerStatus').textContent, 'Checking playback status...');
 	assert.equal(fixture.nodes.get('#retryPlayer').disabled, true);
 	rejectHeartbeat(Object.assign(new Error('This account is already watching on another screen.'), { code: 'SESSION_LIMIT' }));

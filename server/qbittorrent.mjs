@@ -5,10 +5,10 @@
  * saved by the installation owner, never to a browser-supplied URL, and never
  * follows redirects. Credentials and torrent hashes stay on the server.
  *
- * Monitoring is read-only. The separate delete action accepts exactly one
- * server-resolved hash and is reachable only through a one-use confirmation
- * token bound to the owner session, the action and the configuration
- * generation. No bulk, empty or "all" hash can be produced here.
+ * Monitoring is read-only. The separate delete, pause and resume actions
+ * accept exactly one server-resolved hash and are reachable only through a
+ * one-use confirmation token bound to the owner session, the action and the
+ * configuration generation. No bulk, empty or "all" hash can be produced here.
  */
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -1455,7 +1455,9 @@ export function createQbittorrent({ file, fetcher = fetch, clock = Date.now, tim
 		if (!configured(reviewed.target)) throw new QbitError('unconfigured', NOTICES.unconfigured, 409);
 		if (!reviewed.enabled) throw new QbitError('disabled', NOTICES.disabled, 409);
 		const deleteFiles = action === 'remove' ? false : action === 'delete-files' ? true : null;
-		if (deleteFiles === null) throw new QbitError('invalid', 'Choose either remove or delete files.', 400);
+		if (deleteFiles === null && action !== 'pause' && action !== 'resume') {
+			throw new QbitError('invalid', 'Choose remove, delete files, pause or resume.', 400);
+		}
 		if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) throw new QbitError('not-found', NOTICES['not-found'], 404);
 		const known = idMap.get(id);
 		if (!known) throw new QbitError('not-found', NOTICES['not-found'], 404);
@@ -1517,7 +1519,7 @@ export function createQbittorrent({ file, fetcher = fetch, clock = Date.now, tim
 		}
 		let cookie;
 		try {
-			// A destructive request uses a fresh login for the captured target,
+			// A write request uses a fresh login for the captured target,
 			// never a global SID that may belong to a different revision.
 			cookie = await cookieFor(entry, { fresh: true });
 		} catch (error) {
@@ -1533,19 +1535,26 @@ export function createQbittorrent({ file, fetcher = fetch, clock = Date.now, tim
 			throw error;
 		}
 		if (clock() > entry.expiresAt) throw new QbitError('replay', NOTICES.replay, 409);
+		// Pause and resume are one-hash toggles: a modern WebUI uses stop/start,
+		// an older WebUI uses pause/resume. Delete keeps its own documented form.
+		const toggle = entry.action === 'pause' || entry.action === 'resume';
+		const modern = apiAtLeast(2, 11, 0);
+		const route = entry.action === 'pause' ? (modern ? '/api/v2/torrents/stop' : '/api/v2/torrents/pause')
+			: entry.action === 'resume' ? (modern ? '/api/v2/torrents/start' : '/api/v2/torrents/resume')
+				: '/api/v2/torrents/delete';
 		let response;
 		try {
-			// The only destructive request. It goes to entry.target, not config().
+			// The only write request. It goes to entry.target, not config().
 			// There is deliberately no automatic re-authentication retry.
-			response = await rawRequest(entry.target, '/api/v2/torrents/delete', {
+			response = await rawRequest(entry.target, route, {
 				method: 'POST',
-				form: { hashes: entry.hash, deleteFiles: entry.deleteFiles ? 'true' : 'false' }
+				form: toggle ? { hashes: entry.hash } : { hashes: entry.hash, deleteFiles: entry.deleteFiles ? 'true' : 'false' }
 			}, cookie);
 		} catch (error) {
 			if (error?.code === 'source-changed') return refused(entry, 'source-changed', NOTICES['source-changed']);
 			if (error?.code === 'timeout' || error?.code === 'unreachable') return {
 				ok: false, outcome: 'unknown', status: 502, deleteFiles: entry.deleteFiles,
-				message: 'The delete request may have reached qBittorrent, but no answer arrived. Check qBittorrent before trying again. Tellybox will not repeat this request automatically.',
+				message: 'The ' + (toggle ? entry.action : 'delete') + ' request may have reached qBittorrent, but no answer arrived. Check qBittorrent before trying again. Tellybox will not repeat this request automatically.',
 				needsRecheck: true
 			};
 			throw error;
@@ -1557,6 +1566,29 @@ export function createQbittorrent({ file, fetcher = fetch, clock = Date.now, tim
 			throw new QbitError('unreachable', NOTICES.unreachable, 502);
 		}
 		try { await readLimited(response, maxBody); } catch {}
+		if (toggle) {
+			// Verify the resulting state by re-reading the row. An unreadable or
+			// missing row is unknown, never a guessed success.
+			const wantPaused = entry.action === 'pause';
+			let after = null;
+			try { after = await findByHash(entry.hash, entry); } catch { after = null; }
+			const verified = Boolean(after) && after.paused === wantPaused;
+			return {
+				ok: true,
+				outcome: verified ? (wantPaused ? 'paused' : 'resumed') : after ? 'submitted' : 'unknown',
+				action: entry.action,
+				paused: after ? after.paused : null,
+				needsRecheck: !verified,
+				verifiedAt: clock(),
+				message: verified
+					? wantPaused
+						? 'qBittorrent accepted the request and the torrent is now paused.'
+						: 'qBittorrent accepted the request and the torrent is running again.'
+					: after
+						? 'qBittorrent accepted the request, but the torrent has not reached the expected state yet. Check qBittorrent to confirm.'
+						: 'qBittorrent accepted the request, but the resulting state could not be verified. Check qBittorrent to confirm.'
+			};
+		}
 		let verification = 'unknown';
 		try {
 			const after = await findByHash(entry.hash, entry);

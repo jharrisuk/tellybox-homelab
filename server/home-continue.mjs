@@ -22,6 +22,12 @@ import { runHomeUpstream } from './home-episodes.mjs';
 
 export const HOME_CONTINUE_LIMIT = 8;
 export const MAX_CONTINUE_SERIES = 12;
+// Owner default for the production route: an unfinished title drops off
+// Continue after 30 days without a newer resume. The helper option itself
+// defaults to 0 (disabled) so direct callers and existing unit tests keep every
+// piece of evidence; server.mjs opts in and may override it.
+export const CONTINUE_MAX_AGE_DAYS = 30;
+const DAY_MS = 86400000;
 // A duplicate local+streamed copy of one episode is detected after resolution,
 // so keep at most two entries per series before the single lookup.
 export const MAX_CONTINUE_CANDIDATES = MAX_CONTINUE_SERIES * 2;
@@ -85,7 +91,10 @@ function isFinished(entry) {
 	const duration = Math.max(0, Number(entry.duration) || 0);
 	const position = Math.max(0, Number(entry.position) || 0);
 	if (duration > 0 && position >= Math.max(duration * 0.95, duration - 90)) return true;
-	if (entry.state === 'ended' && !(duration > 0)) return true;
+	// An ended event with no known runtime is only a finish when there is no
+	// resume evidence. A mid-title position is a partial stop (a pause timeout),
+	// not a completed title.
+	if (entry.state === 'ended' && !(duration > 0) && !(position > 0)) return true;
 	return false;
 }
 
@@ -250,7 +259,9 @@ function episodeKey(episode) {
 }
 
 /** One record per canonical episode. A playable local copy supplies the position. */
-function reconcile(records) {
+function reconcile(records, { maxAgeDays = 0, now = Date.now } = {}) {
+	const ageDays = Number(maxAgeDays) > 0 ? Number(maxAgeDays) : 0;
+	const cutoff = ageDays > 0 ? Number(now) - ageDays * DAY_MS : 0;
 	const merged = new Map();
 	for (const record of records) {
 		const key = episodeKey(record.episode);
@@ -285,7 +296,12 @@ function reconcile(records) {
 			|| (record.episode._continueUpdated === previous.episode._continueUpdated
 				&& (record.episode._resume || 0) > (previous.episode._resume || 0))) bySeries.set(key, record);
 	}
-	return [...bySeries.values()].map(record => {
+	return [...bySeries.values()].filter(record => {
+		if (!ageDays) return true;
+		const updated = Number(record.episode._continueUpdated);
+		// 0/unknown evidence cannot prove staleness, so it is kept.
+		return !Number.isFinite(updated) || updated <= 0 || updated >= cutoff;
+	}).map(record => {
 		const episode = { ...record.episode };
 		episode.Artwork = episode.Artwork || episode._seriesArtwork || '';
 		delete episode._seriesArtwork;
@@ -387,7 +403,7 @@ function status(episodes, seriesIds, updates, progress, fields) {
  *   `clientProgress` and `clientWatched`, all scoped to this home browser.
  */
 export function createHomeContinue({ lookup, resolve = null, limit = HOME_CONTINUE_LIMIT,
-	maxSeries = MAX_CONTINUE_SERIES, timeoutMs = CONTINUE_LOOKUP_TIMEOUT_MS, now = Date.now } = {}) {
+	maxSeries = MAX_CONTINUE_SERIES, timeoutMs = CONTINUE_LOOKUP_TIMEOUT_MS, maxAgeDays = 0, now = Date.now } = {}) {
 	if (typeof lookup !== 'function') throw new TypeError('A series episode lookup is required.');
 	const requested = Number(limit);
 	const rowLimit = Math.max(1, Math.min(HOME_CONTINUE_LIMIT, Number.isSafeInteger(requested) ? requested : HOME_CONTINUE_LIMIT));
@@ -395,6 +411,8 @@ export function createHomeContinue({ lookup, resolve = null, limit = HOME_CONTIN
 	const seriesCap = Math.max(1, Math.min(MAX_CONTINUE_SERIES,
 		Number.isSafeInteger(requestedSeries) ? requestedSeries : MAX_CONTINUE_SERIES));
 	const timeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : CONTINUE_LOOKUP_TIMEOUT_MS;
+	const requestedAge = Number(maxAgeDays);
+	const ageDays = Number.isFinite(requestedAge) && requestedAge > 0 ? requestedAge : 0;
 
 	return async function continueEpisodes({ items = [], history = [], homeHistory = [], shared = false,
 		allowed = () => true, watched = [], clientProgress = {}, clientWatched = [], clientUpdated = {},
@@ -544,7 +562,7 @@ export function createHomeContinue({ lookup, resolve = null, limit = HOME_CONTIN
 			if (!permitted({ Id: episode.Id, Type: 'Episode', SeriesId: episode.SeriesId })) { denied++; continue; }
 			records.push({ episode, candidate });
 		}
-		const episodes = reconcile(records).slice(0, rowLimit);
+		const episodes = reconcile(records, { maxAgeDays: ageDays, now: current }).slice(0, rowLimit);
 		// Even an unresolved or denied candidate keeps its series out of
 		// Continue: a series card must never stand in for the exact episode.
 		const incomplete = resolveTimedOut ? 'timeout' : resolveErrors > 0 ? 'unresolved-progress' : '';
