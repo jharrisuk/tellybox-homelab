@@ -102,16 +102,16 @@ export function createRelayMedia({ directory, registry, mainKeys, accountLimits,
 			maxSessionSeconds: Math.max(1, Math.min(12 * 60 * 60, Number(maxSessionSeconds) || 6 * 60 * 60)),
 			hardEndsAt: now + Math.max(1, Math.min(12 * 60 * 60, Number(maxSessionSeconds) || 6 * 60 * 60)) * 1000,
 			generation, createdAt: now, clientHeartbeat: now, grantSeconds: 0, grantEndsAt: 0, revoked: false, tombstoneUntil: 0,
-			workerSessionId: '', sessionUrl: '', capability: '', onRelease, stopped: false };
+			workerSessionId: '', sessionUrl: '', capability: '', resourceState: '', onRelease, stopped: false };
 		ledger.register(leaseId, accountKey, { unlimited });
 		const seconds = acquireGrant(lease);
 		if (!seconds) { ledger.settle(leaseId, { acknowledged: true, reason: 'no_budget' }); throw fail('This account has no viewing allowance left for relay playback.', 429, 'RELAY_BUDGET'); }
-		lease.capability = createMediaToken(mainKeys.media.privateKey, {
-			aud: approved.workerId, leaseId, sessionId: lease.sessionId, itemId: lease.itemId, mode, generation,
-			resources: RESOURCES, iat: Math.floor(now / 1000), exp: Math.floor(now / 1000) + lease.maxSessionSeconds, jti: randomUUID()
-		});
 		const control = createRelayControlClient({ worker: approved, mainKey: mainKeys.control, fetcher, clock });
 		try {
+			lease.capability = createMediaToken(mainKeys.media.privateKey, {
+				aud: approved.workerId, leaseId, sessionId: lease.sessionId, itemId: lease.itemId, mode, generation,
+				resources: RESOURCES, iat: Math.floor(now / 1000), exp: Math.floor(now / 1000) + lease.maxSessionSeconds, jti: randomUUID()
+			});
 			const result = await control.prepare(requestBody(lease, approved), `${leaseId}:${generation}`);
 			lease.workerSessionId = result.workerSessionId || '';
 			lease.sessionUrl = publicPath(result.sessionUrl);
@@ -128,6 +128,10 @@ export function createRelayMedia({ directory, registry, mainKeys, accountLimits,
 				duration: lease.duration, audio: lease.audio, subtitles: lease.subtitles, subtitleIndex: lease.subtitleIndex, position: lease.position, grantSeconds: seconds,
 				method: lease.method, videoCodec: lease.videoCodec, audioCodec: lease.audioCodec };
 		} catch (error) {
+			// The lease is registered before playbackUrl() is computed; a local
+			// URL or origin refusal must not leave it in the map until the
+			// heartbeat timeout.
+			leases.delete(leaseId);
 			ledger.settle(leaseId, { acknowledged: true, reason: 'prepare_failed' });
 			try { await control.stop({ workerId: approved.workerId, leaseId, sessionId: lease.sessionId, workerSessionId: lease.workerSessionId, reason: 'prepare_failed' }, `${leaseId}:${generation}:prepare_failed`); } catch {}
 			throw error;
@@ -256,6 +260,9 @@ export function createRelayMedia({ directory, registry, mainKeys, accountLimits,
 			if (!lease || lease.stopped || lease.revoked) { instructions.push({ leaseId: item.leaseId, action: 'stop' }); continue; }
 			lease.lastWorkerSeq = Number(item.seq) || lease.lastWorkerSeq || 0;
 			lease.bytesOutTotal = Number(item.bytesOutTotal) || 0;
+			// The worker's player state (for example a live 'reconnecting' gap) is
+			// stored for the lease view; it never changes grant or revocation rules.
+			lease.resourceState = typeof item.resourceState === 'string' ? item.resourceState.slice(0, 32) : lease.resourceState || '';
 			egress.sessions.set(lease.leaseId, lease.bytesOutTotal);
 			if (clock() - lease.clientHeartbeat > clientHeartbeatTimeoutMs) {
 				instructions.push({ leaseId: lease.leaseId, action: 'stop', reason: 'client_heartbeat_timeout' });
@@ -272,6 +279,7 @@ export function createRelayMedia({ directory, registry, mainKeys, accountLimits,
 		const approved = worker();
 		return { enabled: enabled(), worker: approved ? { workerId: approved.workerId, fingerprint: approved.fingerprint, lastSeen: approved.lastSeen, fresh: workerFresh(approved) } : null,
 			sessions: [...leases.values()].filter(lease => !lease.stopped).length, egress: { bytesOutTotal: egress.bytesOutTotal, updated: egress.updated },
+			leases: [...leases.values()].filter(lease => !lease.stopped).map(lease => ({ leaseId: lease.leaseId, sessionId: lease.sessionId, mode: lease.mode, resourceState: lease.resourceState || '' })),
 			resourceClasses: RESOURCES, maxSessions, maxGrantSeconds };
 	}
 	return { prepare, replace, stop, revoke, clientHeartbeat, tick, workerHeartbeat, status, enabled, playbackUrl, ledger, leases, egress,

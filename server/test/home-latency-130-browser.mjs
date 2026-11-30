@@ -57,13 +57,14 @@ if (!chromePath) {
 	process.exit(0);
 }
 
-const NOW = '2026-11-18T12:00:00Z';
+const NOW = new Date().toISOString();
+const recentAirDate = daysAgo => new Date(Date.parse(NOW) - daysAgo * 86400000).toISOString().slice(0, 10);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAADwAAABaCAYAAADkUTU1AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAHySURBVHhe5cOJTw0AAMfx3x9jTPJSUkpe9+t8HU+vlA5dr+t1X4sW0UKOVotWa5EjRKIZM8bMjBnjP/r5Q76f7aMDmQkm1cGsIybVoWCiSXU4+6hJlZAbMKkS8wMmVaAwyaRKCh0zqZKLk02qlJIUkyq17LhJlRZONanSK06YVBlVaSZVZiTNpMqqSTepgtGTJlV2XYZJlVufaVLlNZwyqQoas0yqUPNpk6qoJWhSlbQGTarS9myTqrwjx6SqiOWYVJXduSZVdW+eSRXpyzepavoLTKrawUKTqm6o0KSqHwmZVA2jRSZV43ixSdU8WWJStUyVmlStF8tMqrbpcpOqYyZsUsUuh02qrtkKk6rnaqVJ1TtXZVLF56tNqoHrEZNqcOGMSTV8s8akGrkdNanGFqMm1cRSrUk1uVxnUk2tnDWpLtytN6mmVxtMqpm1cybVpfVGk2p2o8mkurLZZFLNPWg2qea3Wkyqa4/Om1Q3nrSaVAvbbSbVrWftJtWdnQ6TavFFp0m1tNtpUi3vxUyqldddJtW9/S6TavVtt0m19q7HpFp/32tSbXzoM6k2P8ZNqvuf4ibV1ud+k+rhlwGT6vHXQZNq+9uQSfX0+7BJ9fzHiEm183PUpHr5a8ykevV7zKTa+zNuUr35O2FS7f+bNOl/7Ul9rpLjPJQAAAAASUVORK5CYII=', 'base64');
 
 // The one streamed show whose parent poster is already warm from Seerr/TMDB.
-// The poster path is a real TMDB path so the server's existing /api/web/tmdb-art
-// route (which the live probe answered 200 image/jpeg) resolves real bytes.
+// The poster path follows TMDB's format. The fixture supplies its bytes to
+// the real /api/web/tmdb-art route without contacting the upstream host.
 const STREAMED = { id: 8301, tmdb: 155, name: 'Warm poster show', posterPath: '/qJ2tW6WMUDux911r6m7haRef0WH.jpg' };
 const OTHER_STREAMED = [8302, 8303, 8304].map((id, index) => ({ id, name: 'Library show ' + (index + 1), created_at: NOW }));
 // Streamed duplicates that merge into the two local shows by TMDB identity.
@@ -85,12 +86,12 @@ const localSeriesTwo = {
 const localEpisodes = [1, 2].map(number => ({
 	Id: ('b' + String(number).padStart(31, '0')).slice(0, 32), Name: 'Local episode ' + number, Type: 'Episode',
 	SeriesId: localSeries.Id, SeriesName: localSeries.Name, ParentIndexNumber: 1, IndexNumber: number,
-	PremiereDate: '2026-11-0' + number, RunTimeTicks: 2400e7, UserData: { Played: false }
+	PremiereDate: recentAirDate(8 - number), RunTimeTicks: 2400e7, UserData: { Played: false }
 }));
 const localEpisodeTwo = {
 	Id: ('c' + '9'.repeat(31)).slice(0, 32), Name: 'Quiet local episode', Type: 'Episode',
 	SeriesId: localSeriesTwo.Id, SeriesName: localSeriesTwo.Name, ParentIndexNumber: 1, IndexNumber: 1,
-	PremiereDate: '2026-11-03', RunTimeTicks: 2400e7, UserData: { Played: false }
+	PremiereDate: recentAirDate(4), RunTimeTicks: 2400e7, UserData: { Played: false }
 };
 
 async function startFixture() {
@@ -153,7 +154,7 @@ async function startFixture() {
 			await sleep(delays.get(id) ?? 120);
 			return res.end(JSON.stringify([{
 				id: id * 10, name: 'Show ' + id + ' - S01E01 - Episode', series: { id },
-				season_number: 1, episode_number: 1, air_date: '2026-01-02', duration_secs: 2400, created_at: NOW
+				season_number: 1, episode_number: 1, air_date: recentAirDate(2), duration_secs: 2400, created_at: NOW
 			}]));
 		}
 		const detail = /^\/api\/vod\/series\/(\d+)\/$/.exec(url.pathname);
@@ -224,12 +225,17 @@ async function startFixture() {
 		seriesId: localSeries.Id, position: 120, duration: 2400, state: 'ended',
 		time: Date.now() - 60000, updated: Date.now() - 60000
 	}]));
+	const liveFetch = globalThis.fetch;
+	const fixturePoster = 'https://image.tmdb.org/t/p/w500' + STREAMED.posterPath;
+	globalThis.fetch = (input, init) => String(input) === fixturePoster
+		? Promise.resolve(new Response(png, { headers: { 'Content-Type': 'image/png' } }))
+		: liveFetch(input, init);
 	const { app } = await import('../server.mjs');
 	local.on('request', app);
 	return {
 		base: `http://127.0.0.1:${local.address().port}`, directory, calls, delays,
 		setBrokenBackdrop(value) { brokenBackdrop = value === true; },
-		close() { for (const server of servers) { server.closeAllConnections(); server.close(); } rmSync(directory, { recursive: true, force: true }); }
+		close() { globalThis.fetch = liveFetch; for (const server of servers) { server.closeAllConnections(); server.close(); } rmSync(directory, { recursive: true, force: true }); }
 	};
 }
 

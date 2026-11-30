@@ -118,10 +118,17 @@ export function installAppUpdates(app, directory) {
 		if (!/^\/(?:public\/)?(latest\.json|Tellybox-(phone|tv)-[0-9.]+\.apk)$/.test(req.path)) return res.sendStatus(404);
 		res.setHeader('Cache-Control', 'no-store');
 		res.setHeader('X-Content-Type-Options', 'nosniff');
-		if (req.path.endsWith('.apk')) {
-			res.type('application/vnd.android.package-archive');
+		next();
+	}, express.static(directory, {
+		dotfiles:'deny', index:false, redirect:false, fallthrough:false, cacheControl:false,
+		setHeaders(res, filename) {
+			if (!filename.endsWith('.apk')) return;
+			res.setHeader('Content-Type', 'application/vnd.android.package-archive');
 			res.setHeader('Content-Disposition', 'attachment');
 		}
-		next();
-	}, express.static(directory, { dotfiles:'deny', index:false, redirect:false, fallthrough:false, cacheControl:false }));
+	}), (error, req, res, next) => {
+		if (res.headersSent || (error.statusCode ?? error.status) !== 404 || !req.path.endsWith('.apk')) return next(error);
+		res.removeHeader('Content-Disposition');
+		return res.status(404).type('text/plain').send('That app version is no longer available.');
+	});
 }
