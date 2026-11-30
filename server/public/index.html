@@ -20,7 +20,7 @@
 	<script src="/episode-flow.js" defer></script>
 	<script src="/visitor-ui.js" defer></script>
 	<script src="/coming-calendar.js" defer></script>
-	<script src="/navigation.js" defer></script>
+	<script src="/navigation.js?v=20261129" defer></script>
 	<script src="/taste.js" defer></script>
 	<script src="/playback-warning.js" defer></script>
 	<script src="/playback-tuning.js" defer></script>
@@ -60,8 +60,9 @@
 			</header>
 			<p id="homeFeedStatus" class="status home-status sr-only" role="status" aria-live="polite"></p>
 			<div id="homeRows"></div>
+			<div id="homeDiscovery" hidden></div>
 		</section>
-		<section id="homeDiscovery" class="home-discovery" aria-labelledby="homeDiscoveryTitle" hidden>
+		<section id="homeBrowse" class="home-discovery" aria-labelledby="homeDiscoveryTitle" hidden>
 			<h2 id="homeDiscoveryTitle">Find something to watch</h2>
 			<nav class="home-discovery-links" aria-label="Browse Tellybox">
 				<a href="/?view=movies">Films</a>

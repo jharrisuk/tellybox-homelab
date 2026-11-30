@@ -69,7 +69,7 @@ export function createCatchupPlayer({openArchive,maxSessions=3,clock=Date.now,pa
 		const startOffset=Math.max(0,Math.min(Math.max(0,Math.floor(timeline.duration)-segmentSeconds),
 			Math.floor(requestedSeconds/segmentSeconds)*segmentSeconds));
 		if(jobs.size>=maxSessions)throw fail('Stop another catch-up programme before opening this one.',503);
-		const job={stopped:false,child:null,archive:null,controller:null,cancel:new AbortController(),lastRead:clock(),queue:Promise.resolve(),first:-1,last:-1,requested:-1,startOffset,failures:0};jobs.add(job);
+		const job={stopped:false,child:null,archive:null,controller:null,cancel:new AbortController(),lastRead:clock(),queue:Promise.resolve(),first:-1,last:-1,requested:-1,startOffset,failures:0,onStopped:typeof options?.onStopped==='function'?options.onStopped:null};jobs.add(job);
 		async function kill(){
 			job.controller?.abort();const child=job.child;job.child=null;
 			if(child&&child.exitCode===null){child.kill('SIGTERM');await Promise.race([new Promise(r=>child.once('close',r)),new Promise(r=>setTimeout(r,1000))]);if(child.exitCode===null)child.kill('SIGKILL');}
@@ -80,7 +80,8 @@ export function createCatchupPlayer({openArchive,maxSessions=3,clock=Date.now,pa
 			// provider that ignores cancellation is released promptly instead of
 			// holding the client until the deadline.
 			job.cancel.abort();
-			clearInterval(job.watchdog);clearInterval(job.cleanup);await kill();if(job.directory)await rm(job.directory,{recursive:true,force:true});jobs.delete(job);}
+			clearInterval(job.watchdog);clearInterval(job.cleanup);await kill();if(job.directory)await rm(job.directory,{recursive:true,force:true});jobs.delete(job);
+			if(typeof job.onStopped==='function'){try{job.onStopped();}catch{}}}
 		function reportFailure(stage,elapsedMs){
 			if(job.failures>=3)return;
 			job.failures++;
