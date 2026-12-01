@@ -44,8 +44,18 @@ test('discovery strips credentials, personal data and invalid poster/watch URLs'
 	assert.doesNotMatch(JSON.stringify(item), /private|secret|requestedBy|serviceUrl/);
 });
 
-test('film and TV discovery use separate catalogues and preserve pagination', async () => {
-	const paths = [];
+test('Seerr seasons carry their release year', () => {
+	const item = mediaView({ id: 9, mediaType: 'tv', name: 'A show', seasons: [
+		{ seasonNumber: 1, episodeCount: 10, airDate: '2019-03-04' },
+		{ seasonNumber: 2, episodeCount: 8, airDate: null },
+		{ seasonNumber: 0, episodeCount: 2 }
+	] });
+	assert.equal(item.seasons[0].year, '2019');
+	assert.equal(item.seasons[1].year, '');
+	assert.equal(item.seasons[2].year, '');
+});
+
+test('film and TV discovery use separate catalogues and preserve pagination', async () => {	const paths = [];
 	const service = createSeerr({ config, fetcher: async url => {
 		paths.push(url.pathname + url.search);
 		return Response.json({ totalPages: 10, results: [{ id: 1, title: 'Film', mediaType: 'movie' }, { id: 2, name: 'Show', mediaType: 'tv' }, { id: 3, name: 'Person', mediaType: 'person' }] });
@@ -130,10 +140,10 @@ test('specials follow Seerr settings and unsuccessful upstream requests are not 
 
 test('request status list preserves attention states and excludes upstream identity fields', async () => {
 	const service = createSeerr({ config, fetcher: async url => Response.json(url.pathname.endsWith('/request') ? {
-		pageInfo: { pages: 2 }, results: [{ id: 1, type: 'movie', status: 4, requestedBy: { email: 'secret' }, media: { tmdbId: 42, status: 3 } }]
+		pageInfo: { pages: 2, total: 7 }, results: [{ id: 1, type: 'movie', status: 4, requestedBy: { email: 'secret' }, media: { tmdbId: 42, status: 3 } }]
 	} : { id: 42, title: 'A film', posterPath: '/poster.jpg' }) });
 	const result = await service.requests();
-	assert.equal(result.pages, 2); assert.equal(result.items[0].statusLabel, 'Needs attention');
+	assert.equal(result.pages, 2); assert.equal(result.total, 7); assert.equal(result.items[0].statusLabel, 'Needs attention');
 	assert.equal(result.items[0].poster, '/poster.jpg');
 	assert.doesNotMatch(JSON.stringify(result), /secret|requestedBy/);
 });

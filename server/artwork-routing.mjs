@@ -12,6 +12,14 @@ export function isLocalOrHome(req) {
 	return Boolean(req?.jserverLocal || req?.jserverViewer?.home === true);
 }
 
+// Artwork follows the connection, not the building. A viewer who is "at home"
+// but reached the server through the public origin is still paying for a relay
+// round trip, so the CDN is cheaper and faster for them; only a direct LAN
+// connection keeps the origin image route.
+export function isLocalRequest(req) {
+	return Boolean(req?.jserverLocal);
+}
+
 function queryValue(query, key) {
 	const params = new URLSearchParams(query || '');
 	return params.get(key) || '';

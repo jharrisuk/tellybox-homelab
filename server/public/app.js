@@ -268,7 +268,7 @@ function trustBrowserProgress(access) {
 	if (homeFeedsStarted && isHomeView()) void loadLikedEpisodes().catch(() => {});
 }
 const coming = { tv: [], movies: [], unavailable: [], type: 'tv', expanded: false, featured: null, loaded: false };
-const homeFeedState = { data: null, fetchedAt: 0, context: '', loading: false, generation: 0, deferred: false, artworkDeferred: false, signature: '', artworkSignature: '', settled: false, failed: false, queued: false, queuedInternal: false, authReady: false, scope: '', artworkRestartBudget: 1, favouritesSettled: false, access: null, cacheOrigin: false };
+const homeFeedState = { data: null, fetchedAt: 0, context: '', loading: false, generation: 0, deferred: false, artworkDeferred: false, signature: '', artworkSignature: '', settled: false, failed: false, queued: false, queuedInternal: false, authReady: false, scope: '', artworkRestartBudget: 1, favouritesSettled: false, access: null, cacheOrigin: false, discovery: null };
 
 // Q44: a short-lived, per-account snapshot of the Home feed. It exists so a new
 // tab can paint instantly instead of showing the boot overlay again. It is never
@@ -370,7 +370,7 @@ function armBootOverlayTimeout() {
 }
 // Canonical landing order for the focused Home. Only these rails may render;
 // unknown or extra server rows never dump onto the landing page.
-const homeRowOrder = { 'continue': 0, 'new-episodes': 1, 'for-you': 2, 'new': 3 };
+const homeRowOrder = { 'continue': 0, 'next-up': 1, 'new-episodes': 2, 'for-you': 3, 'new': 4 };
 const homeRowAllowed = new Set(Object.keys(homeRowOrder));
 let homeSkeletonShown = false;
 // Verified watch surfaces can briefly return a short page while availability
@@ -575,12 +575,30 @@ function keepLivePlayback() {
 	return true;
 }
 
+const NATIVE_LIVE_TOLERANCE = 6;
+const NATIVE_LIVE_SNAP_INTERVAL = 10000;
+let lastNativeLiveSnap = -Infinity;
+
+function liveSnapTolerance() {
+	return state.nativeHlsLive ? NATIVE_LIVE_TOLERANCE : 2;
+}
+
+function snapLivePosition(target) {
+	if (sourceSwitchPending) return;
+	if (state.nativeHlsLive) {
+		const now = playbackClock();
+		if (now - lastNativeLiveSnap < NATIVE_LIVE_SNAP_INTERVAL) return;
+		lastNativeLiveSnap = now;
+	}
+	video.currentTime = target;
+}
+
 function keepLiveEdge() {
-	if (!state.live || casting.active || !player.open || viewingBlocked) return;
+	if (!state.live || casting.active || !player.open || viewingBlocked || sourceSwitchPending) return;
 	const seekable = video.seekable;
 	if (!seekable?.length) return;
 	const edge = seekable.end(seekable.length - 1);
-	if (Number.isFinite(edge) && Math.abs(video.currentTime - edge) > 2) video.currentTime = edge;
+	if (Number.isFinite(edge) && Math.abs(video.currentTime - edge) > liveSnapTolerance()) snapLivePosition(edge);
 }
 
 // Actual playback mode decides this, not the channel or item identity.
@@ -756,7 +774,7 @@ async function api(url, body, base = '', timeoutOverride) {
 			throw stopped;
 		}
 		const error = new Error(data.error || 'Could not reach Tellybox. Please try again.');
-		error.status = response.status; error.code = data.code || null; error.retryAfter = data.retryAfter;
+		error.status = response.status; error.code = data.code || null; error.retryAfter = data.retryAfter; error.body = data;
 		throw error;
 	}
 	return response.status === 204 ? null : response.json();
@@ -996,6 +1014,31 @@ function itemProgress(item) {
 	return Math.max(0, Math.round(Number(item.UserData?.PlaybackPositionTicks || 0) / 1e7));
 }
 
+// One honest card status. A countdown needs a known duration; otherwise the card
+// says Resume rather than inventing minutes. Next up only applies to a card with
+// no progress whose episode lookup chose the following episode.
+function continueStatus(progress, runtime, nextUp = false) {
+	if (progress > 0) {
+		if (runtime > 0 && progress < runtime) {
+			const remaining = runtime - progress;
+			if (remaining > 0 && remaining <= 60 * 60)
+				return `${Math.max(1, Math.ceil(remaining / 60))} min left`;
+		}
+		return 'Resume';
+	}
+	return nextUp ? 'Next up' : '';
+}
+
+function continueStatusSpoken(label) {
+	if (!label) return '';
+	if (label === 'Next up') return 'Next up';
+	if (label.endsWith(' min left')) {
+		const minutes = Number(label.replace(' min left', ''));
+		return minutes === 1 ? '1 minute left' : `${minutes} minutes left`;
+	}
+	return 'Resume';
+}
+
 // A failed image is hidden rather than removed: the fallback div and title stay
 // visible, and Home can reuse the same element when artwork resolves later.
 function hideFailedArtwork(image) {
@@ -1007,6 +1050,15 @@ function artworkErrorMessage(image) {
 	return () => { if (!image.dataset.tellyboxFallback) hideFailedArtwork(image); };
 }
 
+function openCardDetails(item) {
+	if (item._discover) {
+		const { type, id } = item._discover;
+		location.assign('/discover?' + new URLSearchParams({ type, id, title: id }));
+		return;
+	}
+	return showDetails(item.Id);
+}
+
 function card(item, releaseDate = false, options = {}) {
 	const button = element('button', 'card');
 	button.dataset.tellyboxItem = item.Id;
@@ -1015,7 +1067,9 @@ function card(item, releaseDate = false, options = {}) {
 	const poster = element('div', 'poster');
 	poster.append(element('div', 'fallback', item.Name));
 	const image = element('img');
-	setArtwork(image, item);
+	if (item._discover && /^\/[A-Za-z0-9_-]+\.(jpg|jpeg|png|webp)$/i.test(item.Artwork || '')) {
+		setArtwork(image, { ...item, Artwork: 'https://image.tmdb.org/t/p/w342' + item.Artwork });
+	} else if (!item._discover || item.Artwork) setArtwork(image, item);
 	image.alt = '';
 	image.loading = 'lazy';
 	image.decoding = 'async';
@@ -1028,13 +1082,14 @@ function card(item, releaseDate = false, options = {}) {
 		? date.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' })
 		: item.CurrentProgram?.Name || [item.ProductionYear, item.Genres?.[0] || (item.Type === 'Episode' ? item.SeriesName : friendlyType(item))].filter(Boolean).join(' · ');
 	button.append(poster, element('h3', '', item.Name), element('p', '', caption));
-	if (item.Type === 'Movie') {
+	if (item._status) button.append(element('span', 'source-note', item._status));
+	if (item.Type === 'Movie' && !item._discover) {
 		const ratings = jserverUI.ratings(item.Ratings, { compact: true });
 		if (!ratings.childElementCount) ratings.append(element('span', 'ratings-empty', 'Not rated yet'));
 		button.append(ratings);
 	}
 	if (item.Source === 'streamed') button.append(element('span', 'source-note', sourceLabel.streamed(item)));
-	button.addEventListener('click', () => options.play ? startPlayback(item, itemProgress(item)) : showDetails(item.Id));
+	button.addEventListener('click', () => options.play ? startPlayback(item, itemProgress(item)) : openCardDetails(item));
 	return button;
 }
 
@@ -1203,7 +1258,7 @@ async function refreshHomeFeedAvailability(generation, context, attempt) {
 	// Keep the snapshot current after verification so a new tab's instant paint
 	// does not re-advertise rows that have since been proven unavailable.
 	writeHomeCache(homeFeedState.access, data);
-	const signature = homeFeedSignature(data) + '|ep' + likedEpisodesSignature();
+	const signature = homeFeedSignature(data) + '|catalogue' + homeCatalogueSignature(data) + '|ep' + likedEpisodesSignature();
 	if (signature === homeFeedState.signature) {
 		// The verification pass returned the same picks; update the quiet status
 		// only. Rebuilding identical rows would flicker the cards the viewer is
@@ -1304,7 +1359,16 @@ function homeArtworkSignature(data) {
 }
 
 function likedEpisodesSignature() {
-	return (newEpisodesRowData()?.items || []).map(item => item?.Id || '').join(',');
+	return homeEpisodeRowsData()
+		.map(row => row.id + '=' + (row.items || []).map(item => item?.Id || '').join(','))
+		.join('|');
+}
+
+function homeCatalogueSignature(data) {
+	return (data?.rows || [])
+		.filter(row => row.id === 'films' || row.id === 'series')
+		.map(row => row.id + '=' + (row.items || []).map(item => item?.Id || '').join(','))
+		.join('|');
 }
 
 // Series the viewer likes: server-synced favourites for the signed-in account,
@@ -1511,10 +1575,14 @@ function firstRegularEpisode(show, history) {
 	return best;
 }
 
-function newEpisodesRowData() {
+// The liked-series release lookup is not one rail: an engaged show resumes or
+// advances to its first unwatched episode, while a show with no progress joins
+// only when its first episode is genuinely recent. Compute both together so a
+// show can never appear twice.
+function homeEpisodeRowsData(now = Date.now()) {
 	const liked = likedSeriesIds();
-	if (!liked.size || !likedEpisodesState.loaded) return null;
-	if (likedEpisodesState.key !== likedSeriesKey(liked)) return null;
+	if (!liked.size || !likedEpisodesState.loaded) return [];
+	if (likedEpisodesState.key !== likedSeriesKey(liked)) return [];
 	const raw = Array.isArray(likedEpisodesState.items) ? likedEpisodesState.items : [];
 	// Continue wins: an unfinished current episode already on screen must not
 	// reappear here as a different episode of the same show.
@@ -1530,7 +1598,6 @@ function newEpisodesRowData() {
 	}
 	const likedShows = new Set();
 	for (const id of liked) { const key = canonical(id); if (key) likedShows.add(key); }
-	const now = Date.now();
 	const shows = new Map();
 	for (const episode of raw) {
 		if (!episodeAvailableNow(episode, now)) continue;
@@ -1547,9 +1614,9 @@ function newEpisodesRowData() {
 		// A local copy wins over a streamed alias of the same episode.
 		if (!existing || (existing.Source === 'streamed' && episode.Source !== 'streamed')) show.episodes.set(numberKey, episode);
 	}
-	if (!shows.size) return null;
+	if (!shows.size) return [];
 	const history = localEpisodeHistory();
-	const chosen = [];
+	const nextUp = [], newEpisodes = [];
 	for (const show of shows.values()) {
 		let resume = null, resumePosition = 0;
 		let furthestSeason = 0, furthestNumber = 0;
@@ -1570,14 +1637,16 @@ function newEpisodesRowData() {
 				furthestNumber = number;
 			}
 		}
-		let pick = null;
-		if (resume) pick = resume;
-		else if (furthestSeason > 0) pick = firstEpisodeAfter(show, furthestSeason, furthestNumber, history);
-		else pick = firstRegularEpisode(show, history);
-		if (pick) chosen.push({ show, episode: pick });
+		if (resume) nextUp.push({ show, episode: resume });
+		else if (furthestSeason > 0) {
+			const pick = firstEpisodeAfter(show, furthestSeason, furthestNumber, history);
+			if (pick) nextUp.push({ show, episode: pick });
+		} else {
+			const pick = firstRegularEpisode(show, history);
+			if (pick) newEpisodes.push({ show, episode: pick });
+		}
 	}
-	if (!chosen.length) return null;
-	chosen.sort((a, b) => {
+	const order = (a, b) => {
 		const dateA = Date.parse(a.episode.PremiereDate), dateB = Date.parse(b.episode.PremiereDate);
 		if (Number.isFinite(dateA) && Number.isFinite(dateB) && dateA !== dateB) return dateB - dateA;
 		if (Number.isFinite(dateB) && !Number.isFinite(dateA)) return 1;
@@ -1586,13 +1655,36 @@ function newEpisodesRowData() {
 		const nameB = (b.show.name || b.episode.SeriesName || b.episode.Name || '').toLowerCase();
 		if (nameA !== nameB) return nameA < nameB ? -1 : 1;
 		return a.episode.Id.localeCompare(b.episode.Id);
-	});
-	return {
-		id: 'new-episodes',
-		title: 'New episodes of your shows',
-		note: 'Fresh episodes from the shows you like',
-		items: chosen.slice(0, 12).map(entry => entry.episode),
 	};
+	const row = (id, title, note, entries) => {
+		if (!entries.length) return null;
+		return { id, title, note, items: entries.sort(order).slice(0, 12).map(entry => entry.episode) };
+	};
+	// A show with no watch history is only "new" while its first episode is
+	// still recent. Older unwatched episodes remain available through the show,
+	// but they are not news.
+	const windowMs = 30 * 24 * 60 * 60 * 1000;
+	const recent = newEpisodes.filter(entry => {
+		const premiere = Date.parse(entry.episode.PremiereDate);
+		return Number.isFinite(premiere) && now - premiere <= windowMs;
+	});
+	return [
+		row('next-up', 'Next up', 'Where you left off in your shows', nextUp),
+		row('new-episodes', 'New episodes of your shows', 'Fresh episodes from the shows you like', recent),
+	].filter(Boolean);
+}
+
+// Kept as the feed's single entry point for the derived episode rails; it now
+// yields Next up and New episodes separately. While the liked-series lookup is
+// still in flight it holds one episode-rail slot, so a late rail never inserts
+// itself above rows that have already painted.
+function newEpisodesRowData(now = Date.now()) {
+	const rows = homeEpisodeRowsData(now);
+	if (rows.length) return rows;
+	if (likedSeriesIds().size > 0 && !likedEpisodesState.loaded) {
+		return [{ id: 'next-up', skeleton: true, title: 'Next up', note: 'Where you left off in your shows' }];
+	}
+	return rows;
 }
 
 async function loadLikedEpisodes() {
@@ -1640,6 +1732,19 @@ async function loadLikedEpisodes() {
 	if (homeFeedState.data && isHomeView()) renderHomeFeed();
 }
 
+// Provider filenames repeat the S/E line and add release noise. A name that
+// carries this episode's own SxxEyy token, or reads as three or more
+// dot-separated tokens, is not useful next to the number we already show.
+function episodeNameLooksLikeProviderFile(name, episode) {
+	if (typeof name !== 'string' || !name.trim()) return false;
+	const season = Number(episode?.ParentIndexNumber), number = Number(episode?.IndexNumber);
+	if (Number.isInteger(season) && season > 0 && Number.isInteger(number) && number > 0) {
+		const token = new RegExp('(?:^|[^a-z0-9])s0*' + season + 'e0*' + number + '(?:[^a-z0-9]|$)', 'i');
+		if (token.test(name)) return true;
+	}
+	return name.split('.').filter(part => part.trim()).length >= 3;
+}
+
 function homeEpisodeTile(episode) {
 	const seriesName = typeof episode.SeriesName === 'string' ? episode.SeriesName.trim() : '';
 	const title = seriesName || episode.Name;
@@ -1655,7 +1760,7 @@ function homeEpisodeTile(episode) {
 		Number.isInteger(episode.IndexNumber) && episode.IndexNumber > 0 ? 'E' + episode.IndexNumber : ''].filter(Boolean).join(' ');
 	const date = Date.parse(episode.PremiereDate);
 	const dateLabel = Number.isFinite(date) ? new Date(episode.PremiereDate).toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' }) : '';
-	const episodeName = episode.Name && episode.Name !== title ? episode.Name : '';
+	const episodeName = episode.Name && episode.Name !== title && !episodeNameLooksLikeProviderFile(episode.Name, episode) ? episode.Name : '';
 	const meta = button.querySelector('p');
 	if (meta) meta.textContent = [number, episodeName, dateLabel].filter(Boolean).join(' · ');
 	const verb = itemProgress(episode) > 30 ? 'Resume' : 'Play';
@@ -1668,24 +1773,28 @@ function homeEpisodeTile(episode) {
 	return wrap;
 }
 
-// Order, dedupe and sanity-check the focused Home rails. The server's other
-// rows (favourites, genre, films, series, top rated) are deliberately not
-// rendered here; they remain available through their own views and filters.
+// Order, dedupe and sanity-check the Home rails. The two catalogue rows come
+// after the personalised rows. Other server rows stay in their own views.
 function orderedHomeRows(data) {
 	const byId = new Map();
 	for (const row of data.rows || []) {
-		if (!row || !homeRowAllowed.has(row.id) || byId.has(row.id)) continue;
+		if (!row || (!homeRowAllowed.has(row.id) && row.id !== 'films' && row.id !== 'series') || byId.has(row.id)) continue;
 		byId.set(row.id, row);
 	}
 	const source = [];
 	if (byId.has('continue')) source.push(byId.get('continue'));
-	const episodeRow = newEpisodesRowData();
-	if (episodeRow) source.push(episodeRow);
+	// Continue is deferred on the web build. Reserve its slot immediately so the
+	// rows below never jump down when the real rail lands.
+	else if (data?.continuePending) source.push({ id: 'continue', skeleton: true, title: 'Continue watching', note: 'Right where you left off' });
+	const episodeRows = newEpisodesRowData();
+	if (episodeRows?.length) source.push(...episodeRows);
 	if (byId.has('for-you')) source.push(byId.get('for-you'));
 	if (byId.has('new')) source.push(byId.get('new'));
+	if (byId.has('films')) source.push(byId.get('films'));
+	if (byId.has('series')) source.push(byId.get('series'));
 	const seen = new Set();
 	const prepared = source.map((row, index) => {
-		const copy = { ...row, _position: homeRowOrder[row.id], _index: index };
+		const copy = { ...row, _position: homeRowOrder[row.id] ?? (row.id === 'films' ? 5 : 6), _index: index };
 		copy.items = (Array.isArray(row.items) ? row.items : []).filter(item => {
 			if (!item || typeof item.Id !== 'string' || !item.Id || typeof item.Name !== 'string' || !item.Name) return false;
 			if (seen.has(item.Id)) return false;
@@ -1694,7 +1803,7 @@ function orderedHomeRows(data) {
 		}).slice(0, 12);
 		if (copy.id === 'continue' && !copy.note) copy.note = 'Right where you left off';
 		return copy;
-	}).filter(row => row.items.length);
+	}).filter(row => row.skeleton || row.items.length);
 	prepared.sort((a, b) => a._position - b._position || a._index - b._index);
 	return prepared.map(({ _position, _index, ...row }) => row);
 }
@@ -1913,25 +2022,45 @@ function applyHomeArtwork(result) {
 	return changed;
 }
 
-// A single compact skeleton rail occupies the same geometry as Continue
-// watching while the feed loads, so the first real rail does not push the
-// heading or discovery strip around. There is no hero skeleton.
-function renderHomeSkeleton() {
-	const rows = $('#homeRows');
-	if (rows) {
-		const section = element('section', 'home-row home-row--continue home-row--skeleton');
-		const heading = element('div', 'shelf-heading');
-		heading.append(element('h2', '', 'Continue watching'), element('p', 'shelf-description', 'Right where you left off'));
-		const grid = element('div', 'release-grid home-row-grid');
+// A skeleton rail occupies the same geometry as the real rail while its data
+// is deferred, so nothing below it moves when the content settles. Continue
+// uses the landscape card shape; the episode rail uses the poster card shape.
+function homeSkeletonSection(row) {
+	const id = row?.id === 'continue' ? 'continue' : 'next-up';
+	const section = element('section', 'home-row home-row--' + id + ' home-row--skeleton');
+	const heading = element('div', 'shelf-heading');
+	heading.append(
+		element('h2', '', row?.title || (id === 'continue' ? 'Continue watching' : 'Next up')),
+		element('p', 'shelf-description', row?.note || (id === 'continue' ? 'Right where you left off' : 'Where you left off in your shows'))
+	);
+	const grid = element('div', 'release-grid home-row-grid');
+	if (id === 'continue') {
 		for (let index = 0; index < 3; index += 1) {
 			const tile = element('div', 'continue-card continue-card--skeleton');
 			tile.setAttribute('aria-hidden', 'true');
 			tile.append(element('span', 'continue-skeleton-line continue-skeleton-title'), element('span', 'continue-skeleton-line continue-skeleton-meta'), element('span', 'continue-skeleton-line continue-skeleton-action'));
 			grid.append(tile);
 		}
-		section.append(heading, grid);
-		rows.replaceChildren(section);
+	} else {
+		for (let index = 0; index < 6; index += 1) {
+			const tile = element('div', 'home-tile');
+			tile.setAttribute('aria-hidden', 'true');
+			const cardNode = element('div', 'card');
+			cardNode.append(element('div', 'poster'), element('h3'), element('p'));
+			tile.append(cardNode, element('span', 'home-info'));
+			grid.append(tile);
+		}
 	}
+	section.append(heading, grid);
+	return section;
+}
+
+// A single compact skeleton rail occupies the same geometry as Continue
+// watching while the feed loads, so the first real rail does not push the
+// heading or discovery strip around. There is no hero skeleton.
+function renderHomeSkeleton() {
+	const rows = $('#homeRows');
+	if (rows) rows.replaceChildren(homeSkeletonSection({ id: 'continue', title: 'Continue watching', note: 'Right where you left off' }));
 	const status = $('#homeFeedStatus');
 	if (status) status.textContent = '';
 	const container = $('#homeFeed');
@@ -1987,7 +2116,10 @@ async function loadHomeFeed(force = false, { internal = false } = {}) {
 		homeFavouritesRequest = null;
 	} else if (!serverFavouritesRequired) homeFeedState.favouritesSettled = true;
 	const payload = homeContextPayload(), context = JSON.stringify(payload);
-	if (!force && homeFeedState.data && homeFeedState.context === context && Date.now() - homeFeedState.fetchedAt < 30 * 60 * 1000) return;
+	if (!force && homeFeedState.data && homeFeedState.context === context && Date.now() - homeFeedState.fetchedAt < 30 * 60 * 1000) {
+		void loadHomeDiscovery();
+		return;
+	}
 	if (homeFeedState.loading) {
 		// A forced refresh queued behind the in-flight request runs once that
 		// request settles. This is how a favourites/context change that arrived
@@ -2024,6 +2156,7 @@ async function loadHomeFeed(force = false, { internal = false } = {}) {
 		writeHomeCache(homeFeedState.access, data);
 		renderHomeFeed();
 		hideBootOverlay();
+		void loadHomeDiscovery();
 		// Continue is one extra request that starts only after the first rows are
 		// on screen. A failure leaves the page without that rail, not an error.
 		if (data.continuePending) void loadHomeContinue(generation, context, payload).catch(() => {});
@@ -2071,6 +2204,112 @@ async function loadHomeFeed(force = false, { internal = false } = {}) {
 	}
 }
 
+const homeDiscoveryRails = [
+	['all', 'New this week'],
+	['top', 'Top rated this week'],
+	['netflix', 'New on Netflix'],
+	['uk-services', 'New on UK services'],
+];
+const homeDiscoveryFreshMs = 10 * 60 * 1000;
+const homeDiscoveryRetryMs = 60 * 1000;
+
+function homeDiscoverItem({ id, type, title, poster, watchId, vodId, statusLabel }) {
+	return {
+		Id: watchId || vodId || `discover:${type}:${id}`,
+		Name: title,
+		Type: type === 'movie' ? 'Movie' : 'Series',
+		Artwork: poster,
+		_discover: { type, id },
+		_status: statusLabel,
+	};
+}
+
+function homeDiscoverRows(sections, homeIds) {
+	const seen = new Set(homeIds);
+	const rows = [];
+	for (const [id, title] of homeDiscoveryRails) {
+		const results = sections.find(section => section?.id === id)?.items;
+		if (!Array.isArray(results)) continue;
+		const items = [];
+		for (const item of results) {
+			if (!item || !['movie', 'tv'].includes(item.type) || !/^\d+$/.test(String(item.id)) || !item.title) continue;
+			const keys = [item.watchId, item.vodId, `discover:${item.type}:${item.id}`].filter(Boolean);
+			if (keys.some(key => seen.has(key))) continue;
+			keys.forEach(key => seen.add(key));
+			items.push(homeDiscoverItem(item));
+			if (items.length === 12) break;
+		}
+		if (items.length) rows.push({ id: 'discover-' + id, title, items });
+	}
+	return rows;
+}
+
+function resetHomeDiscovery() {
+	homeFeedState.discovery?.controller?.abort();
+	homeFeedState.discovery = null;
+	const container = $('#homeDiscovery');
+	if (!container) return;
+	container.hidden = true;
+	container.replaceChildren();
+}
+
+function renderHomeDiscovery() {
+	const discovery = homeFeedState.discovery;
+	const container = $('#homeDiscovery');
+	const home = $('#homeRows');
+	if (!discovery?.sections || !container || !home || !isHomeView()) return;
+	const homeCards = home.querySelectorAll('[data-tellybox-item]');
+	const rows = homeDiscoverRows(discovery.sections, [...homeCards].map(card => card.dataset.tellyboxItem));
+	const signature = JSON.stringify(rows);
+	if (discovery.signature === signature) return;
+	const active = document.activeElement;
+	const tile = container.contains(active) ? active.closest('.home-tile') : null;
+	const previousId = tile?.querySelector('[data-tellybox-item]')?.dataset.tellyboxItem;
+	const isMoreInfo = tile && active.classList.contains('home-info');
+	preserveScrollAnchor(() => {
+		container.replaceChildren(...rows.map(homeRowSection));
+		container.hidden = !rows.length;
+	});
+	if (previousId) {
+		const replacement = [...container.querySelectorAll('[data-tellybox-item]')]
+			.find(card => card.dataset.tellyboxItem === previousId)
+			|| [...homeCards].find(card => card.dataset.tellyboxItem === previousId);
+		const more = isMoreInfo && replacement?.closest('.home-tile')?.querySelector('.home-info');
+		(more || replacement)?.focus({ preventScroll: true });
+	}
+	discovery.signature = signature;
+}
+
+async function loadHomeDiscovery() {
+	const container = $('#homeDiscovery');
+	if (typeof container?.replaceChildren !== 'function' || !homeFeedState.data || !isHomeView()) return;
+	const discovery = homeFeedState.discovery ||= {};
+	if (discovery.controller || Date.now() < discovery.refreshAt) return;
+	const controller = new AbortController();
+	discovery.controller = controller;
+	try {
+		const response = await fetch('/api/discover/new-this-week', { signal: controller.signal, credentials: 'same-origin' });
+		if (!response.ok) throw new Error('Discover unavailable');
+		const data = await response.json();
+		if (homeFeedState.discovery !== discovery || !isHomeView()) return;
+		discovery.sections = Array.isArray(data?.sections) ? data.sections : [];
+		const hasItems = homeDiscoveryRails.some(([id]) => discovery.sections
+			.some(section => section?.id === id && Array.isArray(section.items) && section.items.length > 0));
+		discovery.refreshAt = Date.now() + (hasItems ? homeDiscoveryFreshMs : homeDiscoveryRetryMs);
+		renderHomeDiscovery();
+	} catch {
+		if (homeFeedState.discovery === discovery) {
+			discovery.sections = null;
+			discovery.signature = null;
+			discovery.refreshAt = Date.now() + homeDiscoveryRetryMs;
+			container.hidden = true;
+			container.replaceChildren();
+		}
+	} finally {
+		discovery.controller = null;
+	}
+}
+
 // The deferred Continue half of Home. It is requested only after the first
 // rows have painted, and it never turns a failure into a page error: the rail
 // is simply omitted. The request reuses the exact context body the feed was
@@ -2079,7 +2318,12 @@ async function loadHomeContinue(generation, context, payload) {
 	let result;
 	try { result = await api('/api/web/home/continue', payload); }
 	catch {
-		if (generation === homeFeedState.generation && homeFeedState.data) homeFeedState.data.continuePending = false;
+		if (generation === homeFeedState.generation && homeFeedState.data) {
+			// A failed Continue lookup settles the rail empty. Clear its skeleton
+			// in one repaint so it does not pulse forever above the real rows.
+			homeFeedState.data.continuePending = false;
+			if (isHomeView()) renderHomeFeed();
+		}
 		return;
 	}
 	if (generation !== homeFeedState.generation || context !== homeFeedState.context) return;
@@ -2119,14 +2363,14 @@ function homeContinueTile(item) {
 	}
 	const runtime = item.Type === 'Series' ? 0 : Number(item.RunTimeTicks) / 1e7 || 0;
 	const percent = runtime > 0 && progress > 0 ? Math.min(100, Math.round((progress / runtime) * 100)) : 0;
-	const minutesIn = Math.floor(progress / 60);
-	const visibleResume = minutesIn > 0 ? `Resume - ${minutesIn} min` : '';
-	const spokenProgress = minutesIn > 0 ? `${minutesIn} minutes in` : progress > 0 ? 'under a minute in' : '';
+	const status = continueStatus(progress, runtime, item._nextReason === 'next');
 	const spokenPercent = percent > 0 ? `${percent} percent watched` : '';
+	const spokenStatus = continueStatusSpoken(status);
+	const lead = progress > 0 ? 'Resume' : 'Play';
 	const button = element('button', 'continue-card');
 	button.type = 'button';
 	button.dataset.tellyboxItem = item.Id;
-	button.setAttribute('aria-label', ['Resume', title, metaParts.join(', '), spokenPercent, spokenProgress].filter(Boolean).join(', '));
+	button.setAttribute('aria-label', [lead, title, metaParts.join(', '), spokenPercent, spokenStatus !== lead ? spokenStatus : ''].filter(Boolean).join(', '));
 	const image = element('img', 'continue-art-image');
 	image.alt = '';
 	image.loading = 'lazy';
@@ -2151,18 +2395,20 @@ function homeContinueTile(item) {
 	const body = element('span', 'continue-body');
 	body.append(element('span', 'continue-title', title));
 	if (metaParts.length) body.append(element('span', 'continue-meta', metaParts.join(' · ')));
-	if (percent > 0) {
+	if (percent > 0 || status) {
 		const row = element('span', 'continue-progress-row');
 		row.setAttribute('aria-hidden', 'true');
-		const bar = element('span', 'continue-progress');
-		const fill = element('span', 'continue-progress-fill');
-		fill.style.width = percent + '%';
-		bar.append(fill);
-		row.append(bar, element('span', 'continue-percent', percent + '%'));
+		if (status) row.append(element('span', 'continue-resume continue-status', status));
+		if (percent > 0) {
+			const bar = element('span', 'continue-progress');
+			const fill = element('span', 'continue-progress-fill');
+			fill.style.width = percent + '%';
+			bar.append(fill);
+			row.append(bar, element('span', 'continue-percent', percent + '%'));
+		}
 		body.append(row);
 	}
 	const foot = element('span', 'continue-foot');
-	if (visibleResume) foot.append(element('span', 'continue-resume', visibleResume));
 	const action = element('span', 'continue-action');
 	action.append(element('span', '', 'Resume'), element('span', 'continue-action-mark', '▶'));
 	action.lastChild.setAttribute('aria-hidden', 'true');
@@ -2178,15 +2424,16 @@ function homeTile(item) {
 	// A series card opens its episode browser and resume state. Only films and
 	// episodes start playback directly, so an empty series cannot POST a series
 	// id to the player.
-	wrap.append(card(item, false, { play: item.Type !== 'Series' }));
+	wrap.append(card(item, false, { play: !item._discover && item.Type !== 'Series' }));
 	const more = element('button', 'button quiet home-info', 'More info');
 	more.setAttribute('aria-label', `More info about ${item.Name}`);
-	more.onclick = () => showDetails(item.Id);
+	more.onclick = () => openCardDetails(item);
 	wrap.append(more);
 	return wrap;
 }
 
 function homeRowSection(row) {
+	if (row?.skeleton) return homeSkeletonSection(row);
 	const safeId = String(row.id || '').replace(/[^a-z0-9_-]/gi, '');
 	const headingId = 'homeRowTitle-' + safeId;
 	const section = element('section', 'home-row home-row--' + safeId);
@@ -2196,7 +2443,7 @@ function homeRowSection(row) {
 	title.id = headingId;
 	heading.append(title, element('p', 'shelf-description', row.note || ''));
 	const grid = element('div', 'release-grid home-row-grid');
-	grid.append(...row.items.map(item => row.id === 'continue' ? homeContinueTile(item) : row.id === 'new-episodes' ? homeEpisodeTile(item) : homeTile(item)));
+	grid.append(...row.items.map(item => row.id === 'continue' ? homeContinueTile(item) : row.id === 'next-up' || row.id === 'new-episodes' ? homeEpisodeTile(item) : homeTile(item)));
 	section.append(heading, grid);
 	return section;
 }
@@ -2216,10 +2463,11 @@ function renderHomeFeed() {
 		rows.replaceChildren(...orderedHomeRows(data).map(homeRowSection));
 		applyHomeFeedStatus(data);
 		container.hidden = false;
-		const discovery = $('#homeDiscovery');
-		if (discovery) discovery.hidden = false;
+		const browse = $('#homeBrowse');
+		if (browse) browse.hidden = false;
 	});
-	homeFeedState.signature = homeFeedSignature(data) + '|ep' + likedEpisodesSignature();
+	renderHomeDiscovery();
+	homeFeedState.signature = homeFeedSignature(data) + '|catalogue' + homeCatalogueSignature(data) + '|ep' + likedEpisodesSignature();
 	homeFeedState.artworkSignature = homeArtworkSignature(data);
 	homeFeedState.deferred = false;
 	updateHomeFooter();
@@ -2248,6 +2496,7 @@ function updateHomeFooter(home = isHomeView()) {
 
 function updateHomeSections() {
 	const home = isHomeView();
+	if (!home && homeFeedState.discovery) resetHomeDiscovery();
 	preserveScrollAnchor(() => {
 		const data = homeFeedState.data;
 		if (home && !data && !homeFeedState.failed) {
@@ -2259,7 +2508,8 @@ function updateHomeSections() {
 		// Keep the discovery strip out of the reading flow until the rails have
 		// rendered, so a delayed feed cannot push a visible link down the page.
 		const discoveryReady = Boolean(homeFeedState.data) || homeFeedState.settled;
-		$('#homeDiscovery').hidden = !home || !discoveryReady;
+		const browse = $('#homeBrowse');
+		if (browse) browse.hidden = !home || !discoveryReady;
 		const collection = $('#collectionView');
 		if (collection) {
 			collection.hidden = home;
@@ -2302,6 +2552,7 @@ function setHomeAuthScope(access) {
 		favouriteHome = Boolean((access.local || access.home) && !access.person);
 		serverFavouritesRequired = Boolean(access.local || access.home || access.email);
 		stopHomeArtworkContinuation();
+		if (homeFeedState.discovery) resetHomeDiscovery();
 		resetHomeArtworkRestartBudget();
 		homeFeedState.generation += 1;
 		homeFeedState.data = null;
@@ -2387,6 +2638,7 @@ function showHomeView({ scroll = false } = {}) {
 		homeFeedState.settled = false;
 		homeFeedState.failed = false;
 		homeSkeletonShown = false;
+		if (homeFeedState.discovery) resetHomeDiscovery();
 	}
 	if (warm) {
 		homeSkeletonShown = false;
@@ -3548,8 +3800,19 @@ function heartbeatBody(action) {
 }
 
 async function sendHeartbeat(action, session, base, timeout) {
+	const generation = playGeneration;
 	try {
-		await api('/api/sessions/' + session, heartbeatBody(action), base, timeout);
+		const body = await api('/api/sessions/' + session, heartbeatBody(action), base, timeout);
+		if (generation === playGeneration && session === state.session && !casting.active && action !== 'stop') {
+			if (!state.live) {
+				setSourceOverlay(body?.state === 'switching' ? 'Trying another source...' : body?.state === 'reconnecting' ? 'Reconnecting...' : '');
+			} else if (body?.state === 'switching' && liveSwitchOverlayTimer === null) {
+				setSourceOverlay('Trying another source...');
+				liveSwitchOverlayTimer = setTimeout(() => setSourceOverlay(''), 12000);
+			} else if (body === null && liveSwitchOverlayTimer !== null) {
+				setSourceOverlay('');
+			}
+		}
 		return { error: null };
 	} catch (error) {
 		return { error };
@@ -3564,6 +3827,7 @@ async function report(action) {
 	if (!error) return;
 	if (action === 'stop' || viewingBlocked) return;
 	if (!playbackContextCurrent({ generation, session })) return;
+	if (await sourceSwitchRetry(error)) return;
 	if (error.code === 'VIEWING_LIMIT' || error.code === 'SESSION_LIMIT') {
 		const data = await queryViewingStatus();
 		if (!playbackContextCurrent({ generation, session })) return;
@@ -3744,10 +4008,11 @@ function updateNext() {
 	if (host.hidden || nextRenderedId !== nextEpisode.Id || nextRenderedResult !== nextResult) { showNext(); return; }
 	armCountdown();
 }
-video.addEventListener('timeupdate', () => {
+function keepLiveFloor() {
 	// A live or 24/7 source can reconnect and restart its timestamps earlier. Do
 	// not follow it backwards: return to the live edge instead of rewinding.
-	if (state.live && !casting.active && !video.seeking && !state.playBlocked && liveFloor > video.currentTime + 2) {
+	if (state.live && !casting.active && !video.seeking && !state.playBlocked && !sourceSwitchPending
+		&& liveFloor > video.currentTime + liveSnapTolerance()) {
 		const ranges = video.seekable;
 		let target = 0;
 		if (ranges?.length) {
@@ -3756,9 +4021,13 @@ video.addEventListener('timeupdate', () => {
 			for (let i = 0; i < ranges.length; i++) if (liveFloor >= ranges.start(i) && liveFloor <= ranges.end(i)) { target = liveFloor; break; }
 			if (!target) target = ranges.end(ranges.length - 1);
 		}
-		if (Number.isFinite(target) && target > 0) video.currentTime = target;
+		if (Number.isFinite(target) && target > 0) snapLivePosition(target);
 	}
 	liveFloor = video.currentTime;
+}
+
+video.addEventListener('timeupdate', () => {
+	keepLiveFloor();
 	const position = video.currentTime;
 	skipSegment = TellyboxEpisodeFlow.manualAt(segments, mediaPositionMs(), mediaDurationMs());
 	$('#skipIntro').hidden = !skipSegment || casting.active || state.live;
@@ -3921,6 +4190,8 @@ function playbackCapabilities() {
 async function startPlayback(item, position = 0, keepSettings = false, options = {}) {
 	// Track indexes belong to one file. Choose English afresh for the next episode.
 	keepSettings = keepSettings && state.playing?.Id === item.Id;
+	if (!keepSettings) sourceSwitchAttempts = 0;
+	if (!options.sourceSwitch) { sourceSwitchPending = false; setSourceOverlay(''); }
 	const generation = ++playGeneration;
 	state.playStarting = false;
 	state.playBlocked = false;
@@ -3931,7 +4202,7 @@ async function startPlayback(item, position = 0, keepSettings = false, options =
 	// only before capability probing, so direct playback still proceeds if the
 	// script is unavailable.
 	const hlsReady = nativeHlsPreferred() ? Promise.resolve(false) : loadHlsScript().catch(() => false);
-	const relayReplacement = keepSettings && state.relayMedia === true && Boolean(state.session) && state.playing?.Id === item.Id;
+	const relayReplacement = !options.sourceSwitch && keepSettings && state.relayMedia === true && Boolean(state.session) && state.playing?.Id === item.Id;
 	resetViewingState();
 	saveProgress();
 	if(item.Type==='Catchup'&&!keepSettings&&getProgress(item.Id)>0){
@@ -3995,6 +4266,7 @@ async function startPlayback(item, position = 0, keepSettings = false, options =
 	$('#playerTitle').textContent = playbackTitle(item);
 	setPlayerChannelLogo(item);
 	$('#playerStatus').textContent = '';playerLoading(true);
+	if (options.sourceSwitch) setSourceOverlay('Trying another source...');
 	if (routing.home && !routing.direct && routing.origin && routing.preferLocal && !routing.checked) $('#playerStatus').textContent = 'Checking local playback…';
 	$('#retryPlayer').disabled = true;
 	$('#retryPlain').hidden = true;
@@ -4005,7 +4277,7 @@ async function startPlayback(item, position = 0, keepSettings = false, options =
 		// restarting at the live edge.
 		const capabilities = playbackCapabilities();
 		const providerDefaults = Boolean(playbackTuning && playbackTuning.isProviderPlayback(item, false));
-		const payload = { textSubtitles: true, id: item.Id, quality: Number($('#quality').value), compatibility: state.compatibility, subtitleIndex: Number($('#subtitleTrack').value), relayMedia: true, position: Math.max(0, Math.round((Number(position) || 0) * 1000)), ...(capabilities ? { capabilities } : {}) };
+		const payload = { textSubtitles: true, id: item.Id, quality: Number($('#quality').value), compatibility: state.compatibility, subtitleIndex: Number($('#subtitleTrack').value), relayMedia: true, position: Math.max(0, Math.round((Number(position) || 0) * 1000)), ...(capabilities ? { capabilities } : {}), ...(options.sourceSwitch ? { sourceSwitch: true } : {}) };
 		if (providerDefaults) {
 			// Hidden controls must never send a stale local choice to a provider.
 			// Keep the normal visible defaults: Auto quality, no audio override and
@@ -4025,9 +4297,13 @@ async function startPlayback(item, position = 0, keepSettings = false, options =
 		if (generation !== playGeneration || !player.open) return;
 		const playback = await api('/api/play', payload, sessionBase);
 		if (generation !== playGeneration || !player.open) { await api('/api/sessions/' + playback.session, { action: 'stop' }, sessionBase); return; }
+		sourceSwitchPending = false;
+		setSourceOverlay('');
 		state.session = playback.session;
 		state.sessionBase = sessionBase;
 		state.playbackKind = playback.kind;
+		state.nativeHlsLive = playback.live === true && playback.kind === 'hls' && nativeHlsPreferred();
+		lastNativeLiveSnap = -Infinity;
 		state.relayMedia = playback.mediaRoute === 'relay';
 		// Effective negotiated ceiling from the play response. Auto resolves
 		// against this; an explicit quality choice stays the ceiling because
@@ -4079,7 +4355,7 @@ async function startPlayback(item, position = 0, keepSettings = false, options =
 			const hls = new Hls({ maxBufferLength:30,backBufferLength:30,startPosition:state.live?-1:position, liveSyncDuration:4, liveMaxLatencyDuration:12, maxLiveSyncPlaybackRate:1.5 });
 			state.hls = hls;
 			hls.on(Hls.Events.ERROR, (_, data) => {
-				if (data.fatal) void playbackFailed('Playback was interrupted. Try compatibility mode, or choose a lower quality.', hls, data);
+				if (data.fatal || playbackFailureStatus(data) === 409) void playbackFailed('Playback was interrupted. Try compatibility mode, or choose a lower quality.', hls, data);
 			});
 			hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED,()=>{const selected=Number($('#subtitleTrack').value);hls.subtitleTrack=hls.subtitleTracks.findIndex(t=>t.name==='tellybox-subtitle-'+selected);});
 			hls.on(Hls.Events.MANIFEST_PARSED, () => { if (generation === playGeneration && state.hls === hls) { state.hlsReady = true; nudgePlayback(generation); } });
@@ -4091,6 +4367,9 @@ async function startPlayback(item, position = 0, keepSettings = false, options =
 	} catch (error) {
 		if (generation !== playGeneration) return;
 		playerLoading(false);
+		sourceSwitchPending = false;
+		if (await sourceSwitchRetry(error)) return;
+		setSourceOverlay('');
 		if (error.code === 'VIEWING_LIMIT' || error.code === 'SESSION_LIMIT') showViewingBlocked(error.message, generation);
 		else if (error.code === 'PAUSED_TIMEOUT' || error.code === 'SESSION_IDLE') showPlaybackClosed(error.message, generation);
 		else { $('#playerStatus').textContent = error.message; $('#retryPlayer').disabled = state.playbackKind === 'audio'; $('#retryPlain').hidden = false; }
@@ -4125,12 +4404,60 @@ function policyMessage(denial, fallback) {
 	return fallback;
 }
 
+let sourceSwitchAttempts = 0, sourceSwitchPending = false, sourceOverlay = '';
+let liveSwitchOverlayTimer = null;
+function setSourceOverlay(message) {
+	if (liveSwitchOverlayTimer !== null) {
+		clearTimeout(liveSwitchOverlayTimer);
+		liveSwitchOverlayTimer = null;
+	}
+	const node = $('#playerStatus');
+	if (message) node.textContent = message;
+	else if (sourceOverlay && node.textContent === sourceOverlay) node.textContent = '';
+	sourceOverlay = message;
+}
+function playbackFailureBody(failure) {
+	const response = failure?.response || failure?.data?.response || failure;
+	for (const value of [response?.body, response?.text, response?.data, failure?.networkDetails?.responseText, response]) {
+		try {
+			const body = typeof value === 'string' ? JSON.parse(value) : value;
+			if (body && typeof body.code === 'string') return body;
+		} catch {}
+	}
+	return null;
+}
+function playbackFailureStatus(failure) {
+	const response = failure?.response || failure?.data?.response || failure;
+	return Number(response?.status || response?.code || failure?.networkDetails?.status);
+}
 function compatibilityRequiredFailure(failure) {
 	const response = failure?.response || failure?.data?.response || failure;
-	let code = Number(response?.code || response?.status || failure?.networkDetails?.status);
 	let header = response?.headers?.['x-tellybox-compatibility'];
 	try { if (!header && failure?.networkDetails?.getResponseHeader) header = failure.networkDetails.getResponseHeader('x-tellybox-compatibility'); } catch {}
-	return code === 409 || String(header || '').toLowerCase() === 'required';
+	return String(header || '').toLowerCase() === 'required' || playbackFailureStatus(failure) === 409
+		&& ['VOD_COMPATIBILITY_REQUIRED', 'COPY_TIMELINE_INVALID', 'PLAYBACK_COPY_INVALID', 'COPY_UNPROVEN'].includes(playbackFailureBody(failure)?.code);
+}
+async function sourceSwitchRetry(failure) {
+	if (state.live || state.playing?.Type === 'TvChannel' || casting.active || !player.open || !state.playing || compatibilityRequiredFailure(failure) || playbackFailureStatus(failure) !== 409) return false;
+	const body = playbackFailureBody(failure);
+	if (!['VOD_SOURCE_SWITCH', 'VOD_SOURCES_EXHAUSTED'].includes(body?.code)) return false;
+	if (sourceSwitchPending) return true;
+	if (body.code === 'VOD_SOURCES_EXHAUSTED' || body.retry !== true || Number(body.remaining) <= 0 || sourceSwitchAttempts >= 3) {
+		setSourceOverlay('');playerLoading(false);showPlaybackTrouble();
+		$('#playerStatus').textContent = 'Playback is struggling. Try again or choose a lower quality.';
+		$('#retryPlayer').disabled = false;$('#retryPlain').hidden = false;
+		return true;
+	}
+	sourceSwitchAttempts++;sourceSwitchPending = true;
+	const generation = playGeneration, item = state.playing;
+	const position = Number.isFinite(body.position) && body.position >= 0 ? body.position : playbackPosition();
+	setSourceOverlay('Trying another source...');
+	await new Promise(resolve => setTimeout(resolve, 300));
+	if (generation !== playGeneration || !player.open || casting.active) return true;
+	// The old source has already been released; do not replace or stop it again.
+	state.session = null;
+	await startPlayback(item, position, true, { sourceSwitch: true });
+	return true;
 }
 async function playbackFailed(message, hls, failure) {
 	if (viewingBlocked || (hls && state.hls !== hls)) return;
@@ -4147,12 +4474,14 @@ async function playbackFailed(message, hls, failure) {
 		await startPlayback(state.playing, position, true);
 		return;
 	}
+	if (await sourceSwitchRetry(failure)) return;
 	playerLoading(false);
 	$('#playerStatus').textContent = 'Checking playback status...';
 	$('#retryPlayer').disabled = true;
 	const base = state.sessionBase;
 	const heartbeat = await sendHeartbeat('progress', session, base, 6000);
 	if (viewingBlocked || (hls && state.hls !== hls) || !playbackContextCurrent({ generation, session })) return;
+	if (heartbeat.error && await sourceSwitchRetry(heartbeat.error)) return;
 	const heartbeatDenial = heartbeat.error && (heartbeat.error.code === 'VIEWING_LIMIT' || heartbeat.error.code === 'SESSION_LIMIT')
 		? { code: heartbeat.error.code, message: heartbeat.error.message } : null;
 	if (heartbeatDenial) { showViewingBlocked(policyMessage(heartbeatDenial, message), generation); return; }
@@ -4167,6 +4496,7 @@ async function playbackFailed(message, hls, failure) {
 }
 
 function teardownPlayer() {
+	sourceSwitchPending = false;setSourceOverlay('');
 	++playGeneration;
 	resetPlaybackWarning();
 	if (stillWatching) stillWatching.reset(playbackClock());
@@ -4371,6 +4701,7 @@ setInterval(async () => {
 	reporting = false;
 }, 10000);
 window.addEventListener('pagehide', () => {
+	if (homeFeedState.discovery) resetHomeDiscovery();
 	saveProgress();
 	if (state.session && !casting.active) void fetch(new URL('/api/sessions/' + state.session, state.sessionBase || location.origin), {
 		method: 'POST', keepalive: true, credentials: state.sessionBase ? 'omit' : 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'stop', position: video.currentTime || 0 })
@@ -4402,7 +4733,52 @@ if (player?.addEventListener) player.addEventListener('close', () => {
 	if (homeFeedState.deferred) renderHomeFeed();
 	else applyDeferredHomeArtwork();
 });
-$('#closeDetails').onclick = () => details.close();
+const listOriginKey = 'tellybox-list-origin';
+function armListHandoff(target) {
+	try {
+		sessionStorage.setItem('tellybox-handoff', JSON.stringify({
+			path: target, at: Date.now(), expiresAt: Date.now() + 5 * 60 * 1000
+		}));
+	} catch { /* session storage is best-effort */ }
+}
+// Consume the one-shot list-origin marker written by search.js/discover.js
+// when a result was followed. It must agree with the ?from= in the URL and be
+// fresh; anything else means the previous history entry is not proven to be
+// ours, so history must not be walked. The marker is removed before navigating.
+function takeListOrigin(from) {
+	try {
+		const raw = sessionStorage.getItem(listOriginKey);
+		if (!raw) return false;
+		sessionStorage.removeItem(listOriginKey);
+		let marker = null;
+		try { marker = JSON.parse(raw); } catch { marker = null; }
+		if (!marker || marker.from !== from || marker.path !== '/' + from) return false;
+		if (!Number.isFinite(marker.expiresAt) || Date.now() > marker.expiresAt) return false;
+		if (!Number.isFinite(marker.at) || marker.at > Date.now() + 60 * 1000) return false;
+		return true;
+	} catch { return false; }
+}
+// A title opened from Search or Discover returns to that page, not Home. Only
+// a matching, fresh marker proves the previous history entry belongs to
+// Tellybox. A copied link or unknown history falls back to a direct
+// same-origin navigation instead of walking to some foreign document.
+function closeDetails() {
+	const params = new URLSearchParams(location.search);
+	const from = params.get('from');
+	if (params.has('item') && (from === 'search' || from === 'discover')) {
+		if (takeListOrigin(from) && history.length > 1) {
+			// Arming the handoff marker lets that page restore its scroll and focus.
+			armListHandoff('/' + from);
+			history.back();
+			return;
+		}
+		location.assign('/' + from);
+		return;
+	}
+	details.close();
+}
+$('#closeDetails').onclick = closeDetails;
+if (details?.addEventListener) details.addEventListener('cancel', event => { event.preventDefault(); closeDetails(); });
 $('#closePlayer').onclick = closePlayer;
 for (const type of ['keydown', 'pointerdown', 'touchstart', 'wheel', 'click']) document.addEventListener(type, deliberatePlaybackInput, true);
 document.addEventListener('change', deliberatePlaybackInput, true);

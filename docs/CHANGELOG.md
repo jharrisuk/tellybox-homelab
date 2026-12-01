@@ -1,3 +1,428 @@
+## Server 0.26.105 - 30 November 2026
+
+### Update feeds can name the hostname the app already trusts
+
+- The app update feed may now advertise a hostname listed in
+  `PUBLIC_ORIGIN_ALIASES`, when the request arrived on that host. Versions before
+  0.26.30 only accept a download from the origin they fetched the feed from, so
+  moving to `tellybox.online` left older installations refusing the update with
+  "The update couldn't be downloaded or verified". The previous hostname is now
+  an explicit alias and can name itself again.
+- An injected or unknown Host is still ignored: only the configured allowlist can
+  change the advertised origin, and LAN or private callers keep the configured
+  public origin.
+
+## Server 0.26.104 - 30 November 2026
+
+### A longer Home, and artwork from the CDN
+
+- Home adds "Films for you" and "Series for you" from rows the server already
+  built, so the page is longer without another request.
+- Web, phone and TV load four Discover shelves after Home is interactive:
+  New this week, Top rated this week, New on Netflix and New on UK services. One
+  cached request feeds all four; items already on Home are skipped, each shelf
+  stops at twelve, and the block stays hidden when Discover is unavailable.
+- Artwork now follows the connection rather than the building. A browser at home
+  that reaches the server through the public origin receives signed CDN artwork
+  instead of the origin image route; only a direct LAN connection keeps the
+  origin route.
+- Asking for a pruned app version now answers `404 text/plain` with "That app
+  version is no longer available" instead of an APK-labelled 404, which Android
+  reported as `ERR_INVALID_RESPONSE`.
+
+## Server 0.26.103 - 29 November 2026
+
+### Live switch notice
+
+- A live session now receives a `switching` heartbeat when Dispatcharr moves
+  the channel to a different upstream stream. The web and Android players show
+  "Trying another source..." and clear it on the next normal heartbeat, with a
+  12-second fallback. The notice never starts a VOD retry or changes relay
+  reconnect handling.
+- The monitor tolerates a changed `started_at` on the new stream and one
+  missing poll, and treats zero-client rows as absent. Failed or ambiguous
+  polls never invent a switch.
+
+## Server 0.26.102 - 29 November 2026
+
+### Catch-up stop ends the session at once
+
+- Stopping a direct catch-up session now ends the session immediately instead
+  of waiting for the 120 s watchdog. Previously the HTTP stop returned 204
+  while the session and its producer job stayed alive until the idle read
+  watchdog expired, so the viewer slot lingered for about two minutes and could
+  hold an idle-gated task open. The watchdog remains in place as a safety net
+  for a client that disappears without sending a stop.
+
+## Server 0.26.101 - 29 November 2026
+
+### Download recheck and contained guide overlaps
+
+- A fifth admin-only assistant write tool, `download_recheck`, forces
+  qBittorrent to recheck one torrent and verify its downloaded files. It uses
+  the same preview, single-use 60-second token and audit trail as the other
+  write tools: the confirmation call is token-first, it refuses a hash or name
+  that does not match the previewed item, and qBittorrent only accepts a torrent
+  in a recheckable state. The torrent is paused while checking and resumes
+  afterwards, and the family agent is denied.
+- The guide now prefers a long real block over a short real programme that sits
+  wholly inside it, so a live-event block emitted alongside the base schedule no
+  longer takes both rows down. Only blocks longer than three hours absorb a
+  contained row; ordinary overlaps still drop both sides and count a conflict,
+  and the "To Be Announced" rules are unchanged.
+- The live-channel enumeration now asks Jellyfin for 2,000 channels instead of
+  1,000, so lineups larger than a thousand no longer hide their tail.
+
+## Server 0.26.100 - 29 November 2026
+
+### Forward guide horizon actually applied
+
+- The guide parser still clamped every programme to 24 hours ahead even after
+  the refresh request asked for eight days. It now uses the requested window,
+  so the XMLTV feed and the app guide carry the full week ahead as intended.
+
+## Server 0.26.99 - 29 November 2026
+
+### Seven-day forward guide
+
+- The Dispatcharr guide refresh now pulls eight days forward as well as seven
+  days back. The XMLTV export and the app guide therefore carry the full week
+  ahead, removing the 24-hour forward limit that made the first cutover trade
+  long fixture listings for catch-up history.
+
+## Server 0.26.98 - 29 November 2026
+
+### Seven-day guide export and assistant bandwidth control
+
+- `GET /guide.xml` exports seven days of Tellybox's own guide archive as XMLTV,
+  so Dispatcharr catch-up is no longer limited by upstream retention. The feed
+  is LAN-only and, when `GUIDE_TOKEN` is set, requires `?token=`; it is sent
+  `no-store` and returns 503 rather than an empty or history-only document.
+- Guide parsing keeps a real programme when it overlaps a coarse "To Be
+  Announced"/TBA placeholder instead of dropping both. This restores channels
+  such as QUEST, whose schedule was entirely obscured by placeholder blocks.
+- A fourth admin-only assistant write tool, `bandwidth_limit`, sets or clears
+  the upload cap. It uses the same preview, single-use 60-second token and
+  audit trail as the other write tools; the family agent is denied.
+- Family sessions now record their rules signature and are recreated once when
+  the persisted rules are older than the current release, so a tightened deny
+  cannot be bypassed by an existing chat.
+
+## Server 0.26.97 - 29 November 2026
+
+### Stream resilience and source switching
+
+- Mid-stream VOD playback moves to the next provider source when the current
+  source stops making progress, instead of ending the session. The failed
+  source is remembered for that playback and skipped on the retry, which
+  resumes at the saved position.
+- Relay live playback reopens the channel after an upstream drop, keeping the
+  same encoder and output alive for up to 15 seconds before giving up.
+- The player shows a short "Trying another source..." or "Reconnecting..."
+  overlay during a switch and dismisses it on recovery. Compatibility and
+  client-capability retries keep their existing priority.
+
+## Server 0.26.96 - 29 November 2026
+
+### Assistant download control and relay VOD failover
+
+- A third admin-only assistant write tool, `download_pause`, pauses or resumes
+  one qBittorrent torrent. It uses the same preview, single-use 60-second token
+  and audited target as `download_remove`; the family agent is denied.
+- Relay-media VOD playback now tries the next ordered provider source when the
+  current source fails to open or prepare. Compatibility, client-capability,
+  auth and cancellation errors still fail closed without a provider retry.
+- qBittorrent pause and resume verify the resulting state and treat an
+  unanswered request as unknown rather than retrying it.
+
+## Server 0.26.95 - 29 November 2026
+
+### Assistant writes and provider resilience
+
+- Two admin-only assistant write tools: remove a qBittorrent torrent (keeping or
+  deleting its files) and request a film or series through Seerr. Both use a
+  preview plus one-use confirmation token; the family agent is denied.
+- VOD playback now tries the next provider source when the current source fails
+  to open or prepare, instead of failing the title immediately. Compatibility
+  and client-capability errors still fail closed without a provider retry.
+
+### Continue Watching and app polish
+
+- The Android TV and web Continue cards show a progress bar and one clear
+  status pill (Resume, Next up, or minutes left). The 30-day inactivity rule and
+  newest-first order are unchanged.
+- Android 0.26.65 / build 119 carries the assistant, Continue and navigation
+  polish.
+
+### Source-side names
+
+- The TD136 adapter cleans empty bracket shells from display titles at the
+  source, so `[][][]` no longer reaches Tellybox. Meaningful brackets and
+  non-Latin titles are preserved.
+
+## Server 0.26.94 - 29 November 2026
+
+### Assistant security, chat reliability and polish
+
+- A viewer app on the home network keeps the viewer role. An app credential
+  now always decides the role; `jserverLocal` only gives implicit admin to a
+  plain local browser with no app token.
+- Viewer SSE text is scrubbed as one turn, not one chunk at a time, so a
+  secret, IP or path split across stream chunks cannot be reconstructed.
+- New chat interrupts the running session before forgetting it; Stop only
+  reports success after the server confirms it. Late responses cannot repaint
+  a reset chat.
+- The assistant popup is a true modal for keyboard users, with inert
+  background content where supported, 40 px controls and a wrapping header.
+  The web and Android surfaces keep the quiet "Checking Tellybox" status and
+  brief answers.
+
+### Continue Watching and Home
+
+- Continue Watching now drops items that have not been continued for 30 days;
+  `CONTINUE_MAX_AGE_DAYS` overrides this on the server (`0` disables it). The
+  newest activity stays first, with one card per series.
+- Home reserves skeleton space for deferred Continue and episode rails so a
+  late response does not push painted shelves down.
+- "Next up" and "New episodes" are separate rails: Next up follows progress,
+  New episodes only shows a pick whose premiere is within 30 days. Provider
+  filenames no longer repeat the episode number in the card meta line.
+
+### Names, search and return
+
+- Episode names use Unicode letters and numbers when deciding whether a title
+  is meaningful, so Japanese and accented titles survive. Quality tags are
+  stripped only at the edges, so "The HD Experience" is not shortened.
+- Search stays films, series and live channels only. Closing a title opened
+  from Search or Discover returns to that page with a verified marker; a
+  copied link falls back to the same-origin list instead of walking unknown
+  history. Escape and the Close button share one path.
+
+## Server 0.26.93 - 28 November 2026
+
+### Assistant security and read/UX completion
+
+- The web launcher now opens an in-page chat panel (the webchat popup) instead
+  of navigating to `/agent`: history, new chat, full-page link and close, with
+  the same markdown, streaming, tool chips and approval cards. It loads
+  lazily on first use and falls back to `/agent` if the assets fail. New
+  owner-scoped routes: `GET /api/agent/history`, `POST /api/agent/new`,
+  `GET /api/agent/transcript` (text rows only, redacted for viewers).
+- Discovery season pickers show each season's release year (for example
+  "Season 2 · 2019 · 13 episodes") using Seerr's season air date.
+- Search lists films, series and live channels only; individual episode names
+  are no longer result rows. Episode titles from providers that store empty
+  bracket groups ("[][][]") display as "Episode N" or their real title.
+- Closing a title that was opened from Search or Discover returns to that
+  page instead of Home.
+- The assistant has a read-only `title_lookup` (local library plus request
+  catalogue, with open/request links) and answers title questions in one line.
+  Tool activity is a single "Checking that for you…" status, not a log chip per
+  call, and answers no longer list unrelated search hits or internal details.
+
+- Optional add-ons share one grid: Sonarr/Radarr and the hand-written
+  qBittorrent, Home Assistant and Ask Tellybox rows now keep the same 8px gap.
+  The old markup had the generated list in one container and the other three
+  rows as siblings, so their spacing could not match. The setup stylesheet and
+  script share a new cache key.
+
+- Secure assistant egress is the default: the agent runs only on the internal
+  network and reaches the model through the allowlisting proxy. The old direct
+  layout is a clearly marked development fallback.
+- Redaction covers prefixed secret identifiers, JSON `apiKey`/`key`, escaped
+  JSON and bearer headers. `/proc/*/environ` is denied to read, grep and shell.
+  Family loses all read/glob/grep access; it keeps the typed tools only.
+- The family agent cannot call `tellybox_playback_diagnose`.
+- Tellybox joins the assistant network as `jserver`; the MCP door, `AGENT_URL`
+  and the `:8990` setup probe resolve without manual network commands.
+- New `watching_now`, `users_status` and admin-only `playback_diagnose`
+  read tools. `users_status` returns counts only: Tellybox devices by
+  status/role, Jellyfin users and Dispatcharr accounts.
+- `arr_queue` and `downloads_status` add `uniqueSizeBytes` and
+  `duplicateRows` per download/hash, so stale duplicate queue rows cannot be
+  summed into a false total.
+- `requests_status` returns totals across all Seerr pages in one call; the
+  agent does not need to fetch five pages to answer "how many pending".
+- `/agent` renders sanitized markdown (tables, code, links, lists) without raw
+  HTML or javascript links, and streams at a bounded rate.
+- The admin-only chat launcher appears on local/admin pages and is hidden on
+  `/agent`, login, share and player pages.
+- Shell `curl` and `wget` are hard-denied; the prompt and AGENTS files require
+  typed tools for data and never probing endpoints from shell.
+- Read-only Tellybox tools show as "Checking Tellybox" in the transcript.
+
+## Android 0.26.65 - 29 November 2026
+
+**Not a public source release.** This entry documents the reviewed private home
+installation.
+
+- Continue Watching cards now show a progress bar and a single status pill:
+  Resume, Next up, or the minutes left. The 30-day inactivity rule and
+  newest-first order stay the same.
+- Assistant, home-restore and preview fixes from 0.26.64 are included.
+
+## Android 0.26.64 - 29 November 2026
+
+**Not a public source release.** This entry documents the reviewed private home
+installation.
+
+- Search result focus is restored when returning from a title, and a page that
+  was still loading keeps its loaded sections, query, scroll and focus instead
+  of being rebuilt from scratch.
+- A cached Home launch updates the "Because of your likes" shelf when the
+  background refresh arrives, without moving focus.
+- The assistant screen loads the current chat, shows a quiet checking state,
+  supports New chat and Stop, ignores per-tool rows, and scrolls to the newest
+  answer.
+- Continue Watching uses the same 30-day inactivity rule as the server.
+- Episode titles use Unicode-aware cleanup, and quality tags are removed only
+  at the edges of a name.
+- Home separates "Next up" from "New episodes" and reserves shelf space while
+  deferred rails load.
+
+## Android 0.26.63 - 29 November 2026
+
+**Not a public source release.** This entry documents the reviewed private home
+installation.
+
+- Returning from a title opened in Search restores the focus (and scroll) to the
+  result that was chosen, instead of dropping focus to the window default.
+
+## Android 0.26.62 - 29 November 2026
+
+**Not a public source release.** This entry documents the reviewed private home
+installation.
+
+### Tidier film and episode screens
+
+- The detail hero now uses the width of the screen: a 360dp panel, a 720dp copy
+  column, a larger title and a 15sp synopsis. The dead band before Similar
+  titles is gone and the carousel dots sit inside the home hero.
+- Metadata is a row of icon chips (year, rating, runtime, certificate, source,
+  up to three genres) instead of one grey line.
+- Actions are labelled with icons: Play, Watched, My List, Like, Dislike,
+  Go to show and Info, so nothing is an unlabelled mystery button. Secondary
+  labels use 13sp so the row fits 960dp without clipping.
+- Episodes show a "S6 · E6 · Judgement Day" identity line, the "N episodes left
+  this season" text is a pill, and the transient "Liked" caption no longer
+  replaces the action caption line.
+
+## Android 0.26.61 - 28 November 2026
+
+**Not a public source release.** This entry documents the reviewed private home
+installation.
+
+### Continue Watching survives a pause; faster TV home
+
+- A paused episode no longer disappears from the TV Continue shelf. The
+  availability lookup now drops an episode only when the series answered
+  completely and that exact episode was proven absent; a timed-out or partial
+  answer keeps the remembered card at its remembered position.
+- Pausing persists immediately instead of waiting for the next 10-second
+  heartbeat, so an idle timeout cannot lose the last few seconds.
+- The TV home rails are saved across launches and painted from disk on a cold
+  start, with the normal refresh running behind them.
+
+## Android 0.26.60 - 28 November 2026
+
+**Not a public source release.** This entry documents the reviewed private home
+installation.
+
+### Voice search returned safely, plus platform search
+
+- The TV app is now searchable by the system assistant: the remote's mic button
+  can send a query to Tellybox's search screen (ACTION_SEARCH). Tellybox launches
+  nothing, so this path cannot restart the launcher.
+- Optional in-app mic key on the TV search screen, **off by default**. It uses
+  SpeechRecognizer in-process (RECORD_AUDIO, a `<queries>` entry for the
+  recognition service, and a non-required microphone feature). It never starts
+  another app's recognizer activity — that hand-off is what restarted the TV in
+  0.26.58. One attempt per press, a 12-second timeout, and a persisted
+  auto-disable after a terminal service failure.
+- The key only appears when the TV exposes a recognition service; on sets that
+  do not (for example Fire TV) the A-Z keyboard remains and nothing is launched.
+
+## Android 0.26.59 - 28 November 2026
+
+**Not a public source release.** This entry documents the reviewed private home
+installation.
+
+### TV voice search removed; TV search keyboard tidied
+
+- The TV search screen no longer offers Voice search. `ACTION_RECOGNIZE_SPEECH`
+  resolves to the launcher's assistant on most TVs, and when that responder has
+  no microphone or is broken, its crash restarts the launcher (a full TV reboot
+  on the owner's set). The remote A-Z keyboard remains the input.
+- The TV keyboard keeps one key width on every row: the short V-Z row is padded
+  instead of stretching five keys, and the bottom Space/Delete/Clear/Search row
+  now has the same 8px gap between buttons (Delete and Clear previously had no
+  margin at all).
+- Settings' Android notification link and the share chooser no longer crash on
+  TVs that do not handle those intents; they show a message instead.
+
+## Android 0.26.58 - 28 November 2026
+
+**Not a public source release.** This entry documents the reviewed private home
+installation.
+
+### Admin-only Assistant
+
+- Adds an Assistant row and screen for administrators only. The screen asks the
+  existing Tellybox gateway, so playback, downloads and stack answers come from
+  the server's typed tools rather than direct Jellyfin, *arr or shell calls.
+- The row is hidden for viewers and the server still enforces the admin role and
+  the assistant enable switch.
+- Existing player timeout and Continue watching behaviour is unchanged.
+
+## Server 0.26.91 - 28 November 2026
+
+**Not a public source release.** This entry documents the reviewed private home
+installation.
+
+### Optional assistant
+
+- Adds the `/agent` page and `/api/agent/*` gateway. The runtime is OpenCode,
+  reachable only on loopback or the private compose network; Tellybox is the
+  only door.
+- Local browsers and approved admin apps get the full `admin` agent. Approved
+  viewer apps, remote browsers and home browsers get the restricted `family`
+  agent: read, glob, grep and questions only, with no shell, edit or subagent
+  tools. `fullFamily` stays false.
+- Settings gains an on/off toggle backed by `auth-data/agent.json` (default
+  `{"enabled":false}`). `GET/POST /api/agent/config` is admin + same-origin,
+  audited as `agent_config`, and takes effect without a restart.
+- Precedence: `auth-data/agent-disabled` > `AGENT_ENABLED=0` > `agent.json`.
+- Viewer output is redacted; admin output is raw. One audit line per ask, stop,
+  permission reply, toggle and failure, with a redacted preview.
+- Git upload is denied in the agent config and policies. The runtime has no git
+  credentials, no Docker socket and no auth-data mount.
+
+### Assistant read surface
+
+- Adds typed, read-only tools in the Tellybox process: `stack_status`,
+  `library_search`, `library_presence`, `downloads_status`, `downloads_item`,
+  `requests_status`, `dispatcharr_channels`, `dispatcharr_health`,
+  `dispatcharr_accounts`, `dispatcharr_streams`, `dispatcharr_epg`,
+  `arr_queue`, `arr_history`, `arr_wanted`, `arr_health`, `arr_indexers`,
+  `disk_status`, `logs_tail` and a disabled `containers_status` placeholder.
+- The tools are exposed to OpenCode through a minimal MCP door at
+  `/api/agent/mcp`, registered before the browser auth gate and protected by
+  `AGENT_TOOL_TOKEN` plus a private-address check. The token never reaches a
+  browser. OpenCode is configured to call it at `http://jserver:8082`.
+- Missing configuration returns `{configured:false}`. Row caps, byte caps and
+  redaction apply. There is no raw SQL, raw URL fetch or write tool.
+- `auth-data/arr.json` enables Sonarr, Radarr, Prowlarr and Bazarr reads.
+  qBittorrent, Seerr, Jellyfin and Dispatcharr reuse the credentials Tellybox
+  already holds. The Dispatcharr reads use fixed read-only HTTP routes rather
+  than a Postgres dependency; the handover's `pg`/`auth-data/dispatcharr.json`
+  path is left for a later phase.
+
+### Activity
+
+- A remote installation-password session can now read the full Activity log,
+  matching the page, summary and streams. App credentials keep the stricter
+  app-role check, so a viewer token on the LAN cannot inherit owner access.
+
 ## Android 0.26.57 - 27 November 2026
 
 **Not a public source release.** This entry documents the reviewed private home
