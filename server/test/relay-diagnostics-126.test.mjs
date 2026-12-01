@@ -86,14 +86,14 @@ test('worker session view and heartbeat carry only bounded sanitized player diag
 
 test('worker media terminal failure is JSON with bounded error and code',async t=>{
 	const error=Object.assign(Error('This stream could not be started by the relay. https://provider.example/live?token=secret Try another quality or source.'),
-		{status:502,code:'VOD_ENCODER_EXIT'});
+		{status:502,code:'VOD_CLIENT_UNSUPPORTED'});
 	const f=await fixture(t,{diagnostics:'',readError:error});
 	const prepared=await (await f.prepare()).json();
 	const response=await fetch(f.mediaUrl+prepared.sessionUrl.replace(/index\.m3u8$/,'segment000000000.ts'));
 	assert.equal(response.status,502);
 	assert.match(response.headers.get('content-type')||'',/application\/json/);
 	const body=await response.json();
-	assert.equal(body.code,'VOD_ENCODER_EXIT');
+	assert.equal(body.code,'VOD_CLIENT_UNSUPPORTED');
 	assert.match(body.error,/could not be started/);
 	assert.doesNotMatch(body.error,/provider\.example|token=secret|https?:/);
 	assert.ok(body.error.length<=320);

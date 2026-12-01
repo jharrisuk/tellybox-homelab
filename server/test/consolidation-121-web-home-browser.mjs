@@ -1623,7 +1623,7 @@ async function runLandingOrderScenario(context, viewport) {
 	}
 	const skeleton = await context.evaluate(`(() => {
 		const feed = document.querySelector('#homeFeed');
-		const discovery = document.querySelector('#homeDiscovery');
+		const discovery = document.querySelector('#homeBrowse');
 		const menuRect = (() => { const node = document.querySelector('#menuToggle'); if (!node) return null; const box = node.getBoundingClientRect(); const style = getComputedStyle(node); return { x: box.x, width: box.width, height: box.height, visible: box.width > 0 && box.height > 0 && style.display !== 'none' && style.visibility !== 'hidden' }; })();
 		return {
 			skeletonRow: Boolean(document.querySelector('#homeRows .home-row--skeleton')),
@@ -1648,7 +1648,7 @@ async function runLandingOrderScenario(context, viewport) {
 		const heading = continueRow?.querySelector('.shelf-heading');
 		const firstCard = continueRow?.querySelector('.continue-card');
 		const feed = document.querySelector('#homeFeed');
-		const discovery = document.querySelector('#homeDiscovery');
+		const discovery = document.querySelector('#homeBrowse');
 		const collection = document.querySelector('#collectionView');
 		const headerBottom = rect('.topbar')?.bottom ?? 0;
 		const headingRect = heading ? heading.getBoundingClientRect() : null;
@@ -1659,7 +1659,7 @@ async function runLandingOrderScenario(context, viewport) {
 			innerHeight,
 			headerBottom,
 			feedRect: rect('#homeFeed'),
-			discoveryRect: rect('#homeDiscovery'),
+			discoveryRect: rect('#homeBrowse'),
 			feedVisible: Boolean(feed) && !feed.hidden,
 			discoveryVisible: Boolean(discovery) && !discovery.hidden,
 			collectionHidden: Boolean(collection) && collection.hidden,
