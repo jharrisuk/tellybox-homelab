@@ -282,6 +282,15 @@ test('an installation-password session is an administrator on all five surfaces 
 	assert.equal(status.local, false, 'the owner session is remote, not local access');
 });
 
+test('an installation-password session can read the full Activity log remotely', async t => {
+	const { request } = await fixture(t);
+	const cookie = await ownerCookie(request);
+	const response = await request('remote', '/api/activity', { cookie });
+	assert.equal(response.status, 200, 'the page and the log API share one administrator predicate');
+	const body = await response.json();
+	assert.ok(Array.isArray(body.browsers), 'the full log payload is returned');
+});
+
 test('a signed-in person linked to an approved admin app is an administrator on all five surfaces', async t => {
 	const { request, mail } = await fixture(t, { email: true });
 	const adminApp = await enrollViewer(request, 'Q39 linked admin app');
@@ -383,6 +392,8 @@ test('all five surfaces share the one shipped predicate and the full log stays s
 	assert.match(personAdmin[0], /people\.device\(device\.id\)\.personId === session\.personId/);
 
 	// The full log follows the same policy as the Activity page: the household at
-	// home may read it; everyone else still needs an administrator.
-	assert.match(authSource, /const activityReader = \(req, res, next\) => home\(req\) \? next\(\) : apps\.requireAdmin\(req, res, next\)/, 'the full log is readable at home, otherwise admin');
+	// home and installation administrators (including a remote owner password
+	// session) may read it; everyone else is refused. App credentials keep the
+	// stricter app-role check.
+	assert.match(authSource, /const activityReader = \(req, res, next\) => \{[\s\S]{0,300}?apps\.requireAdmin\(req, res, next\)[\s\S]{0,200}?ownerAdmin\(req\) \|\| home\(req\)/, 'the full log shares the page administrator predicate');
 });

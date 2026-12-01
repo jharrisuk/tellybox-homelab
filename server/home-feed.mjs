@@ -242,7 +242,7 @@ export function viewerHomeContext({ items = [], history = [], shared = false } =
 	return { items: prepared, watched, progress };
 }
 
-export function buildHomeFeed({ items = [], taste = null, favourites = [], watched = [], progress = {}, history = [], episodeContinue = [], episodeSeriesIds = [], continueUpdated = {}, continueWatched = null, now = Date.now() } = {}) {
+export function buildHomeFeed({ items = [], taste = null, favourites = [], watched = [], progress = {}, history = [], episodeContinue = [], episodeSeriesIds = [], continueUpdated = {}, continueWatched = null, continueMaxAgeDays = 0, now = Date.now() } = {}) {
 	const prefs = preferences(taste || { genres: [], exclude: [] });
 	// Confirmed completions and explicit dislikes are separate signals. A dislike
 	// excludes a title everywhere, including Continue watching; a completion only
@@ -363,9 +363,21 @@ export function buildHomeFeed({ items = [], taste = null, favourites = [], watch
 	// Continue whenever its episode-level progress is represented here (even if
 	// that exact episode turned out to be unavailable), so a series is never
 	// substituted for an episode.
+	// The owner age rule applies to every Continue card, films included. The
+	// option defaults to 0 (disabled) so direct callers keep the old behaviour.
+	const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+	const ageDays = Number(continueMaxAgeDays) > 0 ? Number(continueMaxAgeDays) : 0;
+	const continueCutoff = ageDays > 0 ? nowMs - ageDays * 86400000 : 0;
+	const withinContinueAge = item => {
+		if (!ageDays) return true;
+		const updated = Number(item._updated);
+		// 0/unknown evidence cannot prove staleness, so it is kept.
+		return !Number.isFinite(updated) || updated <= 0 || updated >= continueCutoff;
+	};
 	const continueWatching = candidates.filter(item => item._resume > 30 && !item._continuePlayed && !item._continueExcluded
 		&& !(item.Type === 'Series' && suppressedSeries.has(String(item.Id).toLowerCase())))
 		.concat(episodeCandidates)
+		.filter(withinContinueAge)
 		.sort((a, b) => b._updated - a._updated || b._resume - a._resume || String(a._key).localeCompare(String(b._key)))
 		.slice(0, CONTINUE_LIMIT);
 	const favouriteItems = candidates.filter(item => item._favourite && !item._excluded).slice(0, MAX_ROWS);
@@ -375,7 +387,6 @@ export function buildHomeFeed({ items = [], taste = null, favourites = [], watch
 	let recommendationPool = playable.filter(item => !reserved.has(item._key));
 	if (recommendationPool.length < 4) recommendationPool = playable;
 
-	const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
 	const windowIndex = Math.floor(nowMs / WINDOW_MS);
 	const seed = viewerSeed(windowIndex, { weights: prefs.weights, exclude: dislikedIds, favouriteIds, watchedIds, history, progressById });
 	const relevantPool = boundedRelevant(recommendationPool);
