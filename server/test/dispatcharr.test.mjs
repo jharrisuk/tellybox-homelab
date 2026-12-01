@@ -11,6 +11,19 @@ const origin='http://dispatch.test:9191', a='11111111-1111-1111-1111-11111111111
 const channels=[{id:a,name:'BBC',number:'1',epgId:'bbc',nonstop:false},{id:b,name:'24/7 Show',number:'1000',epgId:'loop',nonstop:true}];
 const now=Date.parse('2026-10-22T18:00:00Z');
 const xml=text=>new Response(text).body;
+test('the admin read allowlist accepts the M3U account route and rejects the old SPA path',async t=>{
+	const dir=mkdtempSync(path.join(os.tmpdir(),'dispatch-read-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+	writeFileSync(path.join(dir,'dispatcharr.json'),JSON.stringify({key:'test-key'}));
+	const calls=[];
+	const client=createDispatcharr({file:path.join(dir,'dispatcharr.json'),origin,fetcher:async url=>{
+		calls.push(String(url));
+		return Response.json({results:[]});
+	}});
+	await client.read('/api/m3u/accounts/?page_size=200');
+	assert.deepEqual(calls,[origin+'/api/m3u/accounts/?page_size=200']);
+	await assert.rejects(client.read('/api/accounts/accounts/?page_size=200'),error=>error.status===400);
+	assert.equal(calls.length,1);
+});
 test('channel browsing serves stale metadata immediately, coalesces refreshes and survives a restart', {timeout:2000}, async t=>{
 	const dir=mkdtempSync(path.join(os.tmpdir(),'channel-cache-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
 	const file=path.join(dir,'config.json');let time=now,calls=0,release;
@@ -79,6 +92,14 @@ test('overlapping schedules are flagged instead of displayed as a confident matc
 	const result=await parseEpg(xml('<tv><programme channel="bbc" start="20261022180000 +0000" stop="20261022190000 +0000"><title>A</title></programme><programme channel="bbc" start="20261022183000 +0000" stop="20261022200000 +0000"><title>B</title></programme></tv>'),channels,now);
 	assert.equal(result.conflicts,2);assert.equal(result.channels[0].programmes.length,0);
 	await assert.rejects(()=>parseEpg(xml('<!DOCTYPE tv SYSTEM "file:///etc/passwd"><tv/>'),channels,now));
+});
+test('the guide forward horizon follows the requested window',async()=>{
+	const start=now+5*86400000,end=start+3600000;
+	const stamp=ms=>{const d=new Date(ms),p=v=>String(v).padStart(2,'0');return `${d.getUTCFullYear()}${p(d.getUTCMonth()+1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())} +0000`;};
+	const build=()=>xml('<tv><programme channel="bbc" start="'+stamp(start)+'" stop="'+stamp(end)+'"><title>Later</title></programme></tv>');
+	const count=data=>data.channels.reduce((total,channel)=>total+channel.programmes.length,0);
+	assert.equal(count(await parseEpg(build(),channels,now)),0,'the default window stops at one day');
+	assert.equal(count(await parseEpg(build(),channels,now,8)),1,'an eight-day window keeps a five-day-ahead programme');
 });
 test('guide coalesces requests and keeps only unexpired listings after a refresh failure',async()=>{
 	let count=0,clock=now,fail=false;
