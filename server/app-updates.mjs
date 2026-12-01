@@ -91,6 +91,27 @@ export function adminDownloads(directory,io={readFile:readFileSync,stat:statSync
 }
 
 // Only published binaries and their manifest are public. No device token is needed.
+// A public caller may be answered with the host it used, but only when that
+// host is an explicitly configured alias of this installation. The feed is
+// per-request and no-store, and the allowlist is what stops an injected Host
+// from redirecting a download: versions before 0.26.30 only accept a download
+// from the origin they fetched the feed from, so after a hostname change the
+// old host must still be able to name itself.
+function aliasOrigin(req) {
+	try {
+		const raw = String(req?.headers?.host || '').trim().toLowerCase();
+		if (!raw) return null;
+		const configured = String(process.env.PUBLIC_ORIGIN_ALIASES || '')
+			.split(',').map(value => value.trim()).filter(Boolean);
+		for (const alias of configured) {
+			const url = new URL(alias);
+			if (url.protocol !== 'https:' || url.pathname !== '/' || url.search || url.hash) continue;
+			if (url.host.toLowerCase() === raw) return { origin: url.origin };
+		}
+	} catch { /* fall through to the configured origin */ }
+	return null;
+}
+
 export function installAppUpdates(app, directory) {
 	app.get('/app-updates/downloads.json',(req,res)=>{
 		res.set('Cache-Control','no-store').set('X-Content-Type-Options','nosniff');
@@ -103,7 +124,7 @@ export function installAppUpdates(app, directory) {
 		try {
 			const feed = readManifest(storage,{readFile:readFileSync,stat:statSync});
 			if (!feed || typeof feed !== 'object' || Array.isArray(feed)) throw Error('Invalid release manifest');
-			const origin = installationOrigin();
+			const origin = aliasOrigin(req) || installationOrigin();
 			const expected=edition?'app.tellybox.homelab':process.env.TELLYBOX_APP_PACKAGE||'uk.co.jimbos.jserver';
 			for (const flavour of flavours) if (feed[flavour] !== undefined) {
 				const filename = releaseFile(feed[flavour],flavour,{packageName:expected,publicPath:Boolean(edition),requireComplete:false});
@@ -118,10 +139,17 @@ export function installAppUpdates(app, directory) {
 		if (!/^\/(?:public\/)?(latest\.json|Tellybox-(phone|tv)-[0-9.]+\.apk)$/.test(req.path)) return res.sendStatus(404);
 		res.setHeader('Cache-Control', 'no-store');
 		res.setHeader('X-Content-Type-Options', 'nosniff');
-		if (req.path.endsWith('.apk')) {
-			res.type('application/vnd.android.package-archive');
+		next();
+	}, express.static(directory, {
+		dotfiles:'deny', index:false, redirect:false, fallthrough:false, cacheControl:false,
+		setHeaders(res, filename) {
+			if (!filename.endsWith('.apk')) return;
+			res.setHeader('Content-Type', 'application/vnd.android.package-archive');
 			res.setHeader('Content-Disposition', 'attachment');
 		}
-		next();
-	}, express.static(directory, { dotfiles:'deny', index:false, redirect:false, fallthrough:false, cacheControl:false }));
+	}), (error, req, res, next) => {
+		if (res.headersSent || (error.statusCode ?? error.status) !== 404 || !req.path.endsWith('.apk')) return next(error);
+		res.removeHeader('Content-Disposition');
+		return res.status(404).type('text/plain').send('That app version is no longer available.');
+	});
 }

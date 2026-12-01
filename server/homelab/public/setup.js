@@ -142,7 +142,8 @@ async function load() {
 	relayInfo = await request('relay').catch(() => ({}));
 	relayMediaInfo = await request('relay-media').catch(() => ({}));
 	const expanded = new Set([...document.querySelectorAll('.service-row[open]')].map(card => card.dataset.service));
-	$('#signIn').hidden = true; $('#settings').hidden = false; $('#integrations').replaceChildren(); $('#optionalGroups').replaceChildren();
+	$('#signIn').hidden = true; $('#settings').hidden = false; $('#integrations').replaceChildren();
+	const optional = $('#optionalGroups'); optional.querySelector(':scope > .integration-list')?.remove();
 	$('#runtime').textContent = data.runtime.running ? `Media is running · settings revision ${data.runtime.appliedRevision}` : 'Media is stopped. Save and apply your configuration to start it.';
 	$('#saveStatus').textContent = model.revision === data.runtime.appliedRevision ? 'Saved settings are applied.' : 'Saved settings are waiting to be applied.';
 	$('#appEdition').value = model.apps?.edition || 'public'; $('#appPackage').value = model.apps?.packageName || ''; showAppEdition();
@@ -159,7 +160,11 @@ async function load() {
 		for (const group of section.groups) for (const spec of ordinary.filter(s => s.group === group)) {
 			const card = renderService(spec); card.open = expanded.has(spec.id); list.append(card);
 		}
-		$('#' + section.destination).append(list);
+		const host = $('#' + section.destination);
+		// The optional group also holds the hand-written rows, so the generated
+		// cards go above them inside the same grid.
+		if (section.destination === 'optionalGroups') host.insertBefore(list, host.firstChild);
+		else host.append(list);
 	}
 	$('#notificationMode').value=notificationMode(model.services);
 	$('#customNotifications').replaceChildren(renderService(specs.find(s=>s.id==='firebase'),true));showNotificationMode();
@@ -182,6 +187,7 @@ async function load() {
 	void showRelayMedia().catch(e => { $('#relayMediaStatus').textContent = e.message; });
 	void showHomeAssistant().catch(e => { $('#homeAssistantStatus').textContent = e.message; });
 	void loadQbittorrent();
+	void loadAgent().catch(e => { $('#agentStatus').textContent = e.message; });
 	if (location.hash === '#relayPanel') $('#relayPanel').scrollIntoView({ block: 'start' });
 	if (location.hash === '#homeAssistantPanel') $('#homeAssistantPanel').scrollIntoView({ block: 'start' });
 }
@@ -242,6 +248,45 @@ $('#qbittorrentRemove').onclick = async () => {
 		showQbittorrent(await request('qbittorrent/disconnect', {}));
 		messageNode.textContent = 'Saved connection removed. No qBittorrent request will be made.';
 	} catch (e) { messageNode.textContent = e.message; }
+};
+function modelLabel(value) {
+	const model = String(value || 'deepseek/deepseek-flash');
+	if (model.includes('deepseek-v4-pro')) return 'DeepSeek V4 Pro';
+	if (model.includes('deepseek')) return 'DeepSeek Flash';
+	if (model.includes('qwen')) return 'Qwen4 Max';
+	if (model.includes('ollama')) return 'Ollama';
+	return model;
+}
+function showAgent(data) {
+	$('#agentEnabled').checked = data.enabled === true;
+	$('#agentModel').textContent = data.model || 'deepseek/deepseek-flash';
+	$('#agentDescription').textContent = 'Optional OpenCode assistant · ' + modelLabel(data.model);
+	$('#agentRuntime').textContent = data.available ? 'reachable' : 'not reachable';
+	$('#agentKey').textContent = data.keyConfigured === true ? 'configured' : data.keyConfigured === false ? 'missing' : 'unknown';
+	const badge = data.killSwitch ? ['Kill switch', false] : data.enabled ? ['Enabled', true] : ['Disabled', false];
+	$('#agentState').textContent = badge[0]; $('#agentPanel').dataset.enabled = String(badge[1]);
+	$('#agentStatus').textContent = data.gateway === false
+		? 'The main Tellybox gateway is not running. Start the new server before changing the assistant.'
+		: data.killSwitch ? 'Disabled by the kill switch.'
+			: data.enabled
+				? (data.available ? 'The assistant is enabled and the runtime is reachable.' : 'The assistant is enabled, but the runtime is not reachable.')
+				: 'The assistant is off. No model calls are made.';
+}
+async function loadAgent() {
+	try { showAgent(await request('agent')); }
+	catch (e) { $('#agentStatus').textContent = e.message; }
+}
+$('#agentSave').onclick = async () => {
+	const messageNode = $('#agentMessage');
+	messageNode.textContent = 'Saving...';
+	try { showAgent(await request('agent', { enabled: $('#agentEnabled').checked })); messageNode.textContent = 'Saved.'; }
+	catch (e) { messageNode.textContent = e.message; }
+};
+$('#agentTest').onclick = async () => {
+	const messageNode = $('#agentMessage');
+	messageNode.textContent = 'Testing...';
+	try { showAgent(await request('agent', { action: 'test' })); messageNode.textContent = 'Test complete.'; }
+	catch (e) { messageNode.textContent = e.message; }
 };
 function collect() {
 	const value = structuredClone(model);

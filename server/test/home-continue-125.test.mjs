@@ -277,12 +277,13 @@ test('completed, played and ended episodes are excluded and unavailable ones are
 	const { result, row } = await wiredFeed({ catalogue, history, lookup, watchedIds: [played] });
 
 	assert.equal(result.availability.status, 'complete');
-	assert.equal(result.availability.requested, 2, 'only the two genuinely unfinished candidates were resolved');
+	assert.equal(result.availability.requested, 3, 'a paused episode with no duration is still unfinished');
 	assert.equal(result.availability.missing, 1, 'the unavailable episode is hidden, not invented');
-	assert.deepEqual(result.episodes.map(item => item.Id), [live]);
+	assert.deepEqual([...result.episodes.map(item => item.Id)].sort(), [ended, live].sort());
 	const ids = row.items.map(item => item.Id);
 	assert.ok(ids.includes(live));
-	assert.ok(!ids.includes(finished) && !ids.includes(ended) && !ids.includes(played), 'finished playback is excluded');
+	assert.ok(ids.includes(ended), 'a pause-timeout stop with an unknown runtime keeps its resume card');
+	assert.ok(!ids.includes(finished) && !ids.includes(played), 'finished playback is excluded');
 	assert.ok(!ids.includes(gone) && !ids.includes(goneShow), 'an unavailable episode and its series are hidden');
 	assert.ok(ids.includes(guid(0x5f)), 'the unfinished film is untouched');
 });
