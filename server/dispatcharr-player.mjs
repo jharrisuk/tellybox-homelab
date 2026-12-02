@@ -10,6 +10,9 @@ import { createDiagnosticsBuffer, createProducerProgress } from './producer-prog
 const failure = message => Object.assign(new Error(message), {status:502});
 const LIVE_PRESETS = new Set(['veryfast', 'superfast', 'ultrafast']);
 export const DEFAULT_LIVE_PRESET = 'ultrafast';
+/** A true live upstream end gets three reopens (1s/2s/4s) inside a 15s budget. */
+export const LIVE_RECONNECT_DELAYS = [1000, 2000, 4000];
+export const LIVE_RECONNECT_BUDGET_MS = 15000;
 
 /** Live/direct and relay live share this preset; VOD and catchup keep theirs. */
 export function livePreset(value = process.env.TELLYBOX_LIVE_PRESET) {
@@ -58,13 +61,18 @@ async function probe(buffer) {
 }
 
 export function createDirectPlayer({origin, fetcher = fetch, maxSessions = 6, progressTimeoutMs = 60000, watchdogMs = 10000,
+	reconnectDelays = LIVE_RECONNECT_DELAYS, reconnectBudgetMs = LIVE_RECONNECT_BUDGET_MS,
 	now = Date.now, spawnProcess = spawn, readPlaylist = readFile, probeFn = probe} = {}) {
 	const jobs = new Set();
 	async function start(channel, options = {}) {
 		if (jobs.size >= maxSessions) throw Object.assign(Error('All TV playback slots are busy. Stop another stream and try again.'),{status:503});
-		const job = {controller:new AbortController(),directory:null,child:null,stopped:false,exited:false,exitCode:null,lastRead:now(),progress:{},diagnostics:createDiagnosticsBuffer(),onStopped:options.onStopped};
+		const job = {controller:new AbortController(),directory:null,child:null,stopped:false,exited:false,exitCode:null,state:'playing',reconnecting:false,lastRead:now(),progress:{},diagnostics:createDiagnosticsBuffer(),onStopped:options.onStopped,onState:options.onState};
 		jobs.add(job);
 		job.tracker = createProducerProgress({timeoutMs: progressTimeoutMs, now, onStall: () => { void stop(); }});
+		function setState(state) {
+			job.state = state;
+			if (typeof job.onState === 'function') { try { job.onState(state); } catch {} }
+		}
 		async function stop() {
 			if (job.stopped) return;
 			job.stopped = true;
@@ -79,18 +87,53 @@ export function createDirectPlayer({origin, fetcher = fetch, maxSessions = 6, pr
 			jobs.delete(job);
 			if (typeof job.onStopped === 'function') { try { job.onStopped(); } catch {} }
 		}
+		const open=signal=>options.openStream?options.openStream(signal):fetcher(new URL('/proxy/ts/stream/'+channel.id,origin),{redirect:'error',signal});
+		let reader=null;
+		function wait(ms) {
+			return new Promise(resolve=>{
+				if(job.stopped||job.controller.signal.aborted)return resolve();
+				const timer=setTimeout(done,ms);
+				function done(){clearTimeout(timer);job.controller.signal.removeEventListener('abort',done);resolve();}
+				job.controller.signal.addEventListener('abort',done,{once:true});
+			});
+		}
+		// A relay live upstream can end without the session ending: reopen the
+		// same channel with bounded backoff while the encoder and HLS output
+		// stay alive. Finite (archive) inputs keep their end-of-input behaviour.
+		async function reconnect() {
+			if(job.stopped||options.finite||!options.openStream)return false;
+			const deadline=now()+Math.min(LIVE_RECONNECT_BUDGET_MS,Math.max(0,Number(reconnectBudgetMs)||LIVE_RECONNECT_BUDGET_MS));
+			job.reconnecting=true; setState('reconnecting');
+			let reopened=false;
+			try {
+				for(const delay of reconnectDelays.slice(0,3)) {
+					await wait(Math.max(0,Math.min(delay,deadline-now())));
+					if(job.stopped||now()>=deadline)break;
+					try {
+						const response=await open(AbortSignal.any([job.controller.signal,AbortSignal.timeout(Math.max(1,deadline-now()))]));
+						if(response.ok&&response.body){reader=response.body.getReader();reopened=true;break;}
+						await response.body?.cancel?.().catch(()=>{});
+					} catch {}
+				}
+			} finally {
+				job.reconnecting=false;
+				if(reopened){job.lastRead=now();job.tracker.resume();setState('playing');}
+			}
+			return reopened;
+		}
 		try {
 			// Only a channel obtained from the trusted playlist can choose the input URL.
 			if(!/^[a-f0-9-]{36}$/i.test(channel.id))throw failure('Invalid channel.');
 			job.startupTimer=setTimeout(()=>job.controller.abort(),45000);
 			job.startupTimer.unref?.();
 			job.watchdog=setInterval(()=>{
+				if(job.reconnecting)return;
 				if(now()-job.lastRead>60000) { void stop(); return; }
 				job.tracker.tick();
 			}, Math.max(10, Math.min(10000, Number(watchdogMs) || 10000))).unref();
-			const response=await (options.openStream?options.openStream(job.controller.signal):fetcher(new URL('/proxy/ts/stream/'+channel.id,origin),{redirect:'error',signal:job.controller.signal}));
+			const response=await open(job.controller.signal);
 			if(!response.ok||!response.body)throw failure('Dispatcharr could not open this channel. Please try another channel.');
-			const reader=response.body.getReader(), initial=[]; let bytes=0;
+			reader=response.body.getReader(); const initial=[]; let bytes=0;
 			const [firstTarget, fullTarget] = probeTargets();
 			async function fill(target) {
 				while(bytes<target) {
@@ -131,7 +174,12 @@ export function createDirectPlayer({origin, fetcher = fetch, maxSessions = 6, pr
 				if(stderrBuffer.length>8192)stderrBuffer=stderrBuffer.slice(-8192);
 			});
 			job.child.stdin.on('error',()=>{});
-			const input=Readable.from((async function*(){yield buffer;while(!job.stopped){const next=await reader.read();if(next.done)break;yield Buffer.from(next.value);}})());
+			const input=Readable.from((async function*(){yield buffer;while(!job.stopped){
+				let next;
+				try{next=await reader.read();}catch(error){if(options.finite||!options.openStream||job.stopped)throw error;next={done:true};}
+				if(next.done){if(options.finite||!options.openStream)break;if(await reconnect())continue;if(!job.stopped)void stop();break;}
+				yield Buffer.from(next.value);
+			}})());
 			void pipeline(input,job.child.stdin,{signal:job.controller.signal}).catch(()=>{if(!job.stopped)void stop();});
 			let playlist;
 			while(!job.stopped&&!job.exited) {
