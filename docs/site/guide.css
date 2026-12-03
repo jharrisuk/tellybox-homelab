@@ -103,6 +103,20 @@ p, li { text-wrap: pretty; }
 .service-chevron { width: 18px; height: 18px; flex-basis: 18px; }
 .service-row-body { padding: 0 16px 16px; }
 
+/* One rhythm for the optional add-ons: generated cards and the hand-written
+   rows share a single grid, so every card keeps the same 8px gap. */
+#optionalGroups { display: grid; gap: 8px; }
+#optionalGroups > .integration-list { display: contents; }
+.optional-addons .service-row { margin: 0; }
+
+/* Keep every optional add-on row on the same compact rhythm, including rows
+   that setup.js builds after load. */
+.optional-addons .service-row > .service-row-heading { padding: 12px 16px; gap: 12px; }
+.optional-addons .service-row .service-row-title strong { font-size: 16px; }
+.optional-addons .service-row .service-row-description { margin-top: 2px; font-size: 12.5px; line-height: 1.4; }
+.optional-addons .service-row .service-state { padding: 5px 9px; font-size: 11px; }
+.optional-addons .service-row .service-chevron { width: 18px; height: 18px; flex-basis: 18px; }
+
 html { scroll-behavior: smooth; }
 main > section { margin: 64px 0; scroll-margin-top: 25px; }
 img, figure, svg, table { max-width: 100%; }
@@ -129,6 +143,10 @@ pre.with-copy { padding-top: 55px; }
 .app-downloads { display: flex; flex-wrap: wrap; gap: 12px; }
 .app-downloads a { display: inline-block; padding: 13px 18px; border: 1px solid #405238; border-radius: 12px; background: #293524; color: #ecf3e6; font-weight: 600; text-decoration: none; }
 .app-downloads a:hover { border-color: var(--accent); }
+/* One clear primary action above the fold: install first, then the apps. */
+.welcome .app-downloads { margin: 20px 0 8px; }
+.welcome .app-downloads a:first-child { background: var(--accent); border-color: var(--accent); color: #131a0d; }
+.welcome .app-downloads a:first-child:hover { border-color: #d9ff9c; background: #d9ff9c; }
 .example-note { border-left: 3px solid var(--accent); padding: 16px 22px; background: #1a2417; border-radius: 0 10px 10px 0; color: var(--muted); line-height: 1.7; }
 .guide-note { margin: 20px 0; padding: 16px 20px; background: #182216; border: 1px solid #405238; border-left: 3px solid var(--accent); border-radius: 10px; }
 .guide-note p { margin: 0; color: #dce8d4; font-size: 14px; line-height: 1.7; }

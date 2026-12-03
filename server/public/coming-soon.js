@@ -18,8 +18,18 @@ function element(tag, className = '', text = '') {
 	if (text) node.textContent = text;
 	return node;
 }
+const comingTransportMessage = 'Couldn’t reach your Tellybox. Check your connection and try again.';
 async function api(url) {
-	const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+	let response;
+	try {
+		response = await fetch(url, { credentials: 'same-origin', cache: 'no-store', signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined });
+	} catch (error) {
+		// One friendly sentence for transport failures; the server's own message
+		// is kept below because it is written for the viewer.
+		const failure = new Error(comingTransportMessage);
+		failure.code = 'TRANSPORT';
+		throw failure;
+	}
 	if (response.status === 401) { location.replace('/login'); throw new Error('Please sign in again.'); }
 	if (!response.ok) {
 		const data = await response.json().catch(() => ({}));
@@ -27,6 +37,25 @@ async function api(url) {
 	}
 	return response.json();
 }
+// The shared brand pulse from style.css, so the first paint never shows static
+// "Checking…" text with nothing moving.
+function loadingPanel(label) {
+	const box = element('div', 'brand-loading coming-page-loading');
+	box.id = 'comingLoading';
+	box.setAttribute('role', 'status');
+	box.setAttribute('aria-label', label);
+	const mark = element('img'); mark.src = '/tellybox-mark.svg'; mark.alt = '';
+	const dots = element('span', 'loading-dots', '•••'); dots.setAttribute('aria-hidden', 'true');
+	box.append(mark, dots, element('p', 'detail-loading-text', label));
+	return box;
+}
+function showLoading() {
+	if ($('#comingLoading')) return;
+	const anchor = $('#comingCalendar');
+	if (anchor) anchor.before(loadingPanel('Checking what’s coming up'));
+}
+function hideLoading() { const node = $('#comingLoading'); if (node) node.remove(); }
+function clearComingRetry() { const retry = $('#comingRetry'); if (retry) retry.hidden = true; }
 function pool() {
 	return state.type === 'tv' ? state.tv : state.movies;
 }
@@ -429,6 +458,7 @@ function closeDetails(fromPop = false) {
 }
 
 async function load() {
+	clearComingRetry();
 	try {
 		Object.assign(state, await api('/api/coming-soon'), { loaded: true });
 		const query = new URLSearchParams(location.search);
@@ -445,9 +475,28 @@ async function load() {
 		// A sport deep link lands on the always-visible sport panel.
 		if (requestedType === 'sport' && !$('#comingDetails').open) focusSport();
 	} catch (error) {
+		// One message and one retry, not the same failure printed twice.
 		$('#comingStatus').hidden = false;
 		$('#comingStatus').textContent = error.message;
-		$('#calendarSummary').textContent = error.message;
+		$('#calendarSummary').textContent = '';
+		$('#sportStatus').textContent = '';
+		let retry = $('#comingRetry');
+		if (!retry) {
+			retry = element('button', 'button secondary', 'Try again');
+			retry.id = 'comingRetry';
+			retry.type = 'button';
+			$('#comingStatus').after(retry);
+		}
+		retry.hidden = false;
+		retry.onclick = () => {
+			retry.hidden = true;
+			$('#comingStatus').hidden = true;
+			$('#comingStatus').textContent = '';
+			showLoading();
+			void load();
+		};
+	} finally {
+		hideLoading();
 	}
 }
 

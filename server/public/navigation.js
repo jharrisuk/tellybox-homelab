@@ -20,6 +20,7 @@
 		['Activity', '/activity', ''],
 	];
 	const nav = panel.querySelector('nav');
+	let activityEntry;
 	if (nav) {
 		const view = new URLSearchParams(location.search).get('view');
 		const active = view === 'movies' ? '/?view=movies'
@@ -45,6 +46,10 @@
 			link.className = 'nav-item' + (extra ? ' ' + extra : '') + (href === active ? ' active' : '');
 			if (href === active) link.setAttribute('aria-current', 'page');
 			else link.removeAttribute('aria-current');
+			if (href === '/activity') {
+				link.hidden = true;
+				activityEntry = link;
+			}
 			keep.add(link);
 			nav.append(link);
 		}
@@ -59,12 +64,14 @@
 	// full Settings page; a signed-in remote viewer reaches their own Watching
 	// settings, never the admin surface.
 	const settingsLink = document.querySelector('#remoteSettings');
-	if (settingsLink) {
+	if (settingsLink || activityEntry) {
 		fetch('/api/auth/status', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
 			.then(response => response.ok ? response.json() : null)
 			.then(access => {
 				if (!access) return;
 				const atHome = Boolean(access.local || access.home);
+				if (activityEntry) activityEntry.hidden = !(atHome || access.admin === true);
+				if (!settingsLink) return;
 				settingsLink.hidden = !(atHome || access.authenticated);
 				settingsLink.textContent = 'Settings';
 				if (atHome) settingsLink.href = access.local ? '/settings'
@@ -110,4 +117,100 @@
 	});
 	mobile.addEventListener('change', syncLayout);
 	syncLayout();
+
+	// Admin-only chat launcher. It is hidden until /api/agent/state confirms an
+	// enabled admin, and it is never added on the assistant, login or share pages.
+	// It opens the webchat popup lazily; /agent remains the full-page fallback.
+	function assistantLauncher() {
+		if (!document.body || document.querySelector('.agent-launcher')) return;
+		const path = location.pathname || '';
+		if (/^\/(?:agent(?:\.html)?|login|share(?:-player)?(?:\.html)?|s|play|player|watch)(?:\/|$)/i.test(path)) return;
+		const link = document.createElement('button');
+		link.type = 'button';
+		link.className = 'agent-launcher';
+		link.hidden = true;
+		link.setAttribute('aria-label', 'Ask Tellybox');
+		link.title = 'Ask Tellybox';
+		const ns = 'http://www.w3.org/2000/svg';
+		const svg = document.createElementNS(ns, 'svg');
+		svg.setAttribute('viewBox', '0 0 24 24');
+		svg.setAttribute('aria-hidden', 'true');
+		svg.setAttribute('focusable', 'false');
+		svg.setAttribute('fill', 'none');
+		svg.setAttribute('stroke', 'currentColor');
+		svg.setAttribute('stroke-width', '1.7');
+		svg.setAttribute('stroke-linecap', 'round');
+		svg.setAttribute('stroke-linejoin', 'round');
+		const bubble = document.createElementNS(ns, 'path');
+		bubble.setAttribute('d', 'M5 5.5A2.5 2.5 0 0 1 7.5 3h9A2.5 2.5 0 0 1 19 5.5v7a2.5 2.5 0 0 1-2.5 2.5H10l-4.2 3.4A1 1 0 0 1 4 17.6V5.5Z');
+		svg.appendChild(bubble);
+		for (const x of [9, 12, 15]) {
+			const dot = document.createElementNS(ns, 'circle');
+			dot.setAttribute('cx', String(x));
+			dot.setAttribute('cy', '9');
+			dot.setAttribute('r', '0.9');
+			dot.setAttribute('fill', 'currentColor');
+			dot.setAttribute('stroke', 'none');
+			svg.appendChild(dot);
+		}
+		link.appendChild(svg);
+		link.addEventListener('click', () => openAssistant(link));
+		document.body.appendChild(link);
+		fetch('/api/agent/state', { cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } })
+			.then(response => response.ok ? response.json() : null)
+			.then(state => { if (state) link.hidden = !(state.role === 'admin' && state.enabled === true); })
+			.catch(() => {});
+	}
+
+	// Load the popup on first use only. Any failure falls back to the full page.
+	const POPUP_VERSION = '20261130a';
+	function loadAsset(selector, create) {
+		return new Promise((resolve, reject) => {
+			const existing = document.querySelector(selector);
+			if (existing) {
+				if (existing.dataset.loaded === '1') resolve();
+				else existing.addEventListener('load', () => resolve(), { once: true });
+				return;
+			}
+			const node = create();
+			node.addEventListener('load', () => { node.dataset.loaded = '1'; resolve(); }, { once: true });
+			node.addEventListener('error', reject, { once: true });
+			document.head.appendChild(node);
+		});
+	}
+	async function openAssistant(button) {
+		try {
+			if (!window.TellyboxPopup) {
+				await loadAsset('link[data-agent-popup]', () => {
+					const link = document.createElement('link');
+					link.rel = 'stylesheet';
+					link.href = '/agent.css?v=' + POPUP_VERSION;
+					link.dataset.agentPopup = '1';
+					return link;
+				});
+				await loadAsset('script[data-agent-markdown]', () => {
+					const script = document.createElement('script');
+					script.src = '/agent-markdown.js?v=' + POPUP_VERSION;
+					script.dataset.agentMarkdown = '1';
+					return script;
+				});
+				await loadAsset('script[data-agent-chat]', () => {
+					const script = document.createElement('script');
+					script.src = '/agent-chat.js?v=' + POPUP_VERSION;
+					script.dataset.agentChat = '1';
+					return script;
+				});
+				await loadAsset('script[data-agent-popup]', () => {
+					const script = document.createElement('script');
+					script.src = '/agent-popup.js?v=' + POPUP_VERSION;
+					script.dataset.agentPopup = '1';
+					return script;
+				});
+			}
+			window.TellyboxPopup.open(button);
+		} catch {
+			location.href = '/agent';
+		}
+	}
+	assistantLauncher();
 })();

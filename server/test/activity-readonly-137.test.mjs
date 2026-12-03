@@ -86,7 +86,7 @@ test('activity.summary returns sanitized aggregate statistics and active playbac
 	const summary = activity.summary();
 	assert.equal(summary.readOnly, true);
 	assert.ok(Number.isFinite(summary.generatedAt) && summary.generatedAt > 0, 'generatedAt is a timestamp');
-	assert.deepEqual(summary.stats, { active: 4, downloads: 1, plays: 4, failed: 0, remoteIps: 2 });
+	assert.deepEqual(summary.stats, { active: 4, downloads: 1, plays: 4, failed: 0, playFailed: 0, remoteIps: 2 });
 	assert.equal(summary.downloadCount, 1);
 	assert.deepEqual(summary.bandwidth, { measuredMbps: 12.5, mbps: 50, activeTransfers: 2 });
 

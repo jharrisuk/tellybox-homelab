@@ -25,6 +25,9 @@ export function validateWorker(input = {}) {
 		mainControlKeyFile: text(input.mainControlKeyFile || '', 'Main control key file', 500)
 	};
 	if (!/^100\.\d+\.\d+\.\d+$/.test(worker.tailscaleIp)) throw fail('Use the relay Tailscale IPv4 address.');
+	// The ID becomes a systemd ExecStart argument, so it must be a single word.
+	// Same rule as the enrolment path, which also rejects spaces and shell metacharacters.
+	if (!/^[A-Za-z0-9._:-]+$/.test(worker.workerId)) throw fail('Use a worker ID with letters, numbers, dot, colon, dash or underscore.');
 	if (!/^[A-Za-z0-9._/:@-]+$/.test(worker.image)) throw fail('Use a simple image reference.');
 	if (!/^\/[A-Za-z0-9._/-]+$/.test(worker.dataDirectory)) throw fail('Use an absolute worker data directory without shell characters.');
 	if (worker.mediaPort === worker.controlPort) throw fail('Media and control ports must differ.');
@@ -90,16 +93,21 @@ ${block}\treverse_proxy ${c.homeTailscaleIp}:8083 {
 /** Insert only the media handler into an existing Caddyfile, with backup and rollback. */
 export function scopedCaddyScript({ mediaPort = 18086, block = relayMediaCaddyBlock({ mediaPort }), upstream = '', caddyFile = '/etc/caddy/Caddyfile', site = '' } = {}) {
 	const marker = 'Tellybox relay media worker';
+	// Only a plain hostname is accepted: it is interpolated into the script.
+	if (site && !/^[A-Za-z0-9.*_-]+$/.test(site)) throw fail('Use a plain hostname for the Caddy site.');
 	const escaped = block.replace(/\\/g, '\\\\').replace(/`/g, '\\`').replace(/\$/g, '\\$');
 	return `#!/bin/sh
 set -eu
 test "$(id -u)" = 0 || { echo "Run through passwordless sudo."; exit 1; }
 target="\${1:-${caddyFile}}"
 site="\${2:-${site}}"
+test -n "$site" || echo "Warning: no site given; the block is inserted into the first site block in $target." >&2
 test -f "$target" || { echo "No existing Caddyfile fragment at $target."; exit 1; }
 grep -q '${marker}' "$target" && { echo "Relay media block is already present. Nothing changed."; exit 0; }
-backup=/var/lib/tellybox-relay-worker/Caddyfile.$(date +%Y%m%d%H%M%S)
-install -d -m 700 "$(dirname "$backup")"
+# The default backup directory is fixed for real hosts; tests may point it elsewhere.
+backupDir="\${TELLYBOX_RELAY_BACKUP_DIR:-/var/lib/tellybox-relay-worker}"
+backup="$backupDir/Caddyfile.$(date +%Y%m%d%H%M%S)"
+install -d -m 700 "$backupDir"
 cp "$target" "$backup"
 next=$(mktemp)
 awk -v block="$(cat <<'TELLYBOX_MEDIA_BLOCK'
@@ -110,7 +118,7 @@ in_site && /^[[:space:]]*handle[[:space:]]*\\{/ && inserted==0 { printf "%s\\n",
 { print }
 END { if (inserted==0) exit 9 }
 ' "$target" > "$next" || { echo "Could not find the target site's handle block. No change."; rm -f "$next"; exit 9; }
-caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile || { echo "Caddy validation failed. No change."; rm -f "$next"; exit 10; }
+caddy validate --config "$next" --adapter caddyfile || { echo "Caddy validation failed. No change."; rm -f "$next"; exit 10; }
 install -m 644 "$next" "$target"
 rm -f "$next"
 if ! systemctl reload caddy; then

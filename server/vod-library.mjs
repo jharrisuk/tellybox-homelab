@@ -9,19 +9,162 @@ const gone = api => route => api(route).catch(error => {
 	throw error;
 });
 const providerName = record => clean(record?.m3u_account?.name).slice(0,100);
+const activeProvider = record => Boolean(record?.m3u_account&&record.m3u_account.is_active!==false&&providerName(record));
+// Dispatcharr orders VOD relations by account priority descending, then
+// relation id ascending (see its VOD proxy). Match that exactly so the
+// displayed provider is the one its stream route would choose.
+const providerOrder = (a,b)=>(Number(b.m3u_account.priority)||0)-(Number(a.m3u_account.priority)||0)
+	||(Number(a.id)||0)-(Number(b.id)||0)
+	||providerName(a).localeCompare(providerName(b));
+export function orderedProviderRecords(records) {
+	return Array.isArray(records)?records.filter(activeProvider).sort(providerOrder):[];
+}
 export function selectProvider(records) {
-	if(!Array.isArray(records))return null;
-	// Dispatcharr orders VOD relations by account priority descending, then
-	// relation id ascending (see its VOD proxy). Match that exactly so the
-	// displayed provider is the one its stream route would choose.
-	return records.filter(record=>record?.m3u_account&&record.m3u_account.is_active!==false&&providerName(record))
-		.sort((a,b)=>(Number(b.m3u_account.priority)||0)-(Number(a.m3u_account.priority)||0)
-			||(Number(a.id)||0)-(Number(b.id)||0)
-			||providerName(a).localeCompare(providerName(b)))[0]||null;
+	return orderedProviderRecords(records)[0]||null;
 }
 export function providerLabel(records) {
 	const chosen=selectProvider(records);
 	return chosen?providerName(chosen):'';
+}
+const sourceNumber = value => {
+	const number=Number(value);
+	return value!==null&&value!==undefined&&String(value).trim()!==''&&Number.isSafeInteger(number)&&number>=0?number:undefined;
+};
+// Stable identity for one route to a title. The same key is used for candidate
+// de-duplication and for the short-lived mid-stream failure memory.
+export function vodSourceKey(source) {
+	return [source?.type,source?.uuid??source?.id??'',source?.account??'',source?.streamId??''].join('|');
+}
+// Build the ordered source candidates for one film or episode. The first entry
+// is the exact primary route the catalogue already used; the rest are provider
+// relations in Dispatcharr priority order, followed by the account-less UUID
+// route so an unavailable provider can never make a playable title unplayable.
+export function orderProviderSources(records, raw) {
+	const type=raw?.type==='Movie'?'movie':raw?.type==='Episode'?'episode':'';
+	if(!type)return [];
+	const uuid=raw?.data?.uuid;
+	const ordered=orderedProviderRecords(records);
+	const fallbackProvider=providerLabel(records)||'Dispatcharr';
+	const result=[],seen=new Set();
+	const add=source=>{
+		const key=vodSourceKey(source);
+		if(seen.has(key))return;
+		seen.add(key);result.push(source);
+	};
+	for(const record of ordered){
+		const provider=providerLabel([record])||'Dispatcharr';
+		if(type==='movie'){
+			add({type,uuid,account:sourceNumber(record.m3u_account?.id),streamId:record.stream_id,provider});
+		}else{
+			const account=sourceNumber(record.m3u_account?.id),streamId=sourceNumber(record.stream_id);
+			add({type,uuid,...(account===undefined?{}:{account}),...(streamId===undefined?{}:{streamId}),provider});
+		}
+	}
+	add({type,uuid,account:undefined,streamId:undefined,provider:fallbackProvider});
+	return result;
+}
+// Provider lookup is only a route hint. Its failure must still leave the
+// account-less UUID route available for playback.
+export async function loadVodSourceCandidates(raw, providerRecords) {
+	let records=[];
+	try{records=await providerRecords(raw);}catch{}
+	return orderProviderSources(records,raw);
+}
+const VOD_FAILOVER_CATEGORIES=new Set(['input_open','http_status','timeout','invalid_data','unsupported_codec','decoder_error','conversion_failed']);
+const VOD_FAILOVER_CODES=new Set(['VOD_PRODUCER_STALL']);
+const VOD_NO_FAILOVER_CODES=new Set(['VOD_COMPATIBILITY_REQUIRED','RELAY_CLIENT_UNSUPPORTED','VOD_CLIENT_UNSUPPORTED','VOD_USER_CANCELLED','ABORT_ERR',
+	// A down worker is not a provider failure. Every candidate would pay the full
+	// prepare timeout for the same dead control endpoint, so fail fast instead.
+	'RELAY_WORKER_UNREACHABLE']);
+export function shouldFailoverVod(error) {
+	if(!error||typeof error!=='object')return false;
+	const code=String(error.code||'').trim();
+	if(VOD_NO_FAILOVER_CODES.has(code)||/CLIENT_(?:CAPABILITY_)?UNSUPPORTED|CLIENT_CAPABILIT|CAPABILIT.*UNSUPPORTED/i.test(code)
+		||/OWNER_RACE|^(?:AUTH|OWNER|CANCEL)/i.test(code))return false;
+	if(error.name==='AbortError'||error.cancelled===true||error.canceled===true)return false;
+	// vodPlayer.start wraps failures at its boundary. Preserve the one-shot
+	// compatibility contract even if the 409 was projected to a generic 502.
+	if(/needs compatibility playback/i.test(String(error.message||'')))return false;
+	const status=Number(error.status);
+	if([401,403,409,410,499].includes(status))return false;
+	if(Number.isFinite(status)&&status>=500)return true;
+	const category=String(error.category||error.failureCategory||error.failure?.category||'').toLowerCase();
+	if(VOD_FAILOVER_CATEGORIES.has(category))return true;
+	if(VOD_FAILOVER_CODES.has(code)||/^VOD_ENCODER_/i.test(code))return true;
+	return VOD_FAILOVER_CATEGORIES.has(code.toLowerCase());
+}
+// Mid-stream failures are remembered per owner and title, not per provider
+// route alone: another viewer must still be able to start the same source. The
+// map is bounded and every entry expires after five minutes so a recovered
+// provider is retried on the next play rather than being suppressed forever.
+export function createVodSourceFailures({ttlMs=5*60000,maxEntries=500,clock=Date.now}={}) {
+	const entries=new Map();
+	// The last source offered for an owner+title. A relay stall is reported by
+	// the worker, not the main media route, so the retry must be able to mark
+	// that exact source without trusting a client-supplied key.
+	const last=new Map();
+	const key=(owner,itemId)=>String(owner??'')+'|'+String(itemId??'');
+	const entry=(owner,itemId)=>{
+		const id=key(owner,itemId),hit=entries.get(id);
+		if(!hit)return null;
+		if(hit.until<=clock()){entries.delete(id);return null;}
+		return hit;
+	};
+	function reset(owner,itemId){const id=key(owner,itemId);entries.delete(id);last.delete(id);}
+	function hasKey(owner,itemId,sourceKey){
+		const hit=entry(owner,itemId);
+		return Boolean(hit&&hit.sources.has(String(sourceKey)));
+	}
+	function markKey(owner,itemId,sourceKey){
+		const id=key(owner,itemId),now=clock();
+		let hit=entries.get(id);
+		if(!hit||hit.until<=now){hit={sources:new Set(),attempt:0};entries.delete(id);}
+		hit.sources.add(String(sourceKey));
+		hit.attempt=hit.sources.size;
+		hit.until=now+ttlMs;
+		entries.set(id,hit);
+		while(entries.size>maxEntries)entries.delete(entries.keys().next().value);
+		return hit.attempt;
+	}
+	function mark(owner,itemId,source){return markKey(owner,itemId,vodSourceKey(source));}
+	function filter(owner,itemId,sources){
+		return (Array.isArray(sources)?sources:[]).filter(source=>!hasKey(owner,itemId,vodSourceKey(source)));
+	}
+	function count(owner,itemId){const hit=entry(owner,itemId);return hit?hit.sources.size:0;}
+	function remember(owner,itemId,source){
+		const id=key(owner,itemId);
+		last.set(id,{sourceKey:vodSourceKey(source),until:clock()+ttlMs});
+		while(last.size>maxEntries)last.delete(last.keys().next().value);
+	}
+	function markLast(owner,itemId){
+		const id=key(owner,itemId),hit=last.get(id);
+		if(!hit||hit.until<=clock()){last.delete(id);return 0;}
+		return markKey(owner,itemId,hit.sourceKey);
+	}
+	return {reset,has:hasKey,hasKey,mark,markKey,filter,count,remember,markLast};
+}
+// Try candidate sources in priority order. Only provider/input failures move to
+// the next source; compatibility, capability, auth/owner and cancellation errors
+// are rethrown immediately. A partial direct object attached to a failure is
+// stopped before the next attempt so no encoder slot is leaked.
+export async function startVodSources(candidates, start, options) {
+	const list=Array.isArray(candidates)?candidates:[];
+	let lastError=null;
+	for(let index=0;index<list.length;index++){
+		let direct=null;
+		try{
+			direct=await start(list[index],options);
+			return {source:list[index],direct};
+		}catch(error){
+			const partial=direct||error?.direct||error?.playback;
+			if(partial&&typeof partial.stop==='function'){
+				try{await partial.stop();}catch{}
+			}
+			lastError=error;
+			if(index===list.length-1||!shouldFailoverVod(error))throw error;
+		}
+	}
+	throw lastError||Object.assign(Error('No streamed playback source is available.'),{status:502});
 }
 
 export function ratingValue(item,source='rating') {
@@ -30,16 +173,61 @@ export function ratingValue(item,source='rating') {
 	if(rating&&Number.isFinite(Number(rating.value)))return Number(rating.value)/Number(rating.max||10);
 	return name?null:Number(item.CommunityRating)>0?Number(item.CommunityRating)/10:null;
 }
-export function vodView(item,type='Movie') {
-	const year=positive(item.year)||Number(clean(item.name).match(/(?:\(| - )(19\d{2}|20\d{2})\)?$/)?.[1])||undefined;
+// Quality tokens are metadata decorations only at the edges of a name. Match
+// them as whole tokens (never a bare substring) so a real title such as
+// "The HD Experience" keeps every word. Brackets around an edge token are
+// consumed with it, and runs of tokens/separators are stripped together.
+const QUALITY_TOKEN=String.raw`(?:uhd|fhd|hd|sd|4k|8k|hevc|h264|h265|aac|web-?dl|bluray|multi|subs?|\d{3,4}p)`;
+const QUALITY_NAME=new RegExp('^'+QUALITY_TOKEN+'$','i');
+const QUALITY_GAP='[\\s\\-–—:|·]*';
+const QUALITY_MARK='(?:[\\[\\(\\{]\\s*)?'+QUALITY_TOKEN+'(?:\\s*[\\]\\)\\}])?';
+const QUALITY_PREFIX=new RegExp('^'+QUALITY_GAP+'(?:'+QUALITY_MARK+QUALITY_GAP+')+','i');
+const QUALITY_SUFFIX=new RegExp('(?:'+QUALITY_GAP+QUALITY_MARK+')+'+QUALITY_GAP+'$','i');
+// Provider episode names often arrive as empty bracket groups ("[][][]") or as
+// the show name followed by decorations. Show a readable episode rather than
+// punctuation: strip empty groups and edge quality tags, drop a leading show
+// name, and fall back to "Episode N" when nothing meaningful is left.
+function episodeDisplayName(raw,item) {
+	const series=clean(item.series?.name);
+	const number=positive(item.episode_number);
+	let value=String(raw||'')
+		// Drop empty or quality-only bracket groups, but keep "[Part 1]" and
+		// "[Director's Cut]" which are part of the title.
+		.replace(/\[([^\]]*)\]/g,(match,inner)=>{
+			const text=String(inner||'').trim();
+			if(!text)return ' ';
+			const parts=text.split(/[^A-Za-z0-9]+/).filter(Boolean);
+			return parts.length&&parts.every(part=>QUALITY_NAME.test(part))?' ':match;
+		})
+		.replace(/\(\s*\)/g,' ')
+		.replace(QUALITY_PREFIX,'')
+		.replace(QUALITY_SUFFIX,'')
+		.replace(/\s+/g,' ')
+		.replace(/^[\s\-–—:|·]+|[\s\-–—:|·]+$/g,'')
+		.trim();
+	if(series) {
+		const escaped=series.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+		value=value.replace(new RegExp('^'+escaped+'\\s*[-–—:|·]\\s*','i'),'').trim();
+	}
+	// "S01E02 - Pilot" or "S01E02 Pilot" keeps only the story title.
+	value=value.replace(/^(?:s\d{1,4}\s*e\d{1,4}|e\d{1,4})\s*[-–—:|·]?\s*/i,'').trim();
+	// A show-name or season prefix can expose another edge decoration.
+	value=value.replace(QUALITY_PREFIX,'').replace(QUALITY_SUFFIX,'').trim();
+	if(!/[\p{L}\p{N}]/u.test(value))value='';
+	if(series&&value.toLowerCase()===series.toLowerCase())value='';
+	return value||(number?'Episode '+number:'Episode');
+}
+
+export function vodView(item,type='Movie') {	const year=positive(item.year)||Number(clean(item.name).match(/(?:\(| - )(19\d{2}|20\d{2})\)?$/)?.[1])||undefined;
 	const id=positive(item.id);
 	if(!id||!clean(item.name)||!['Movie','Series','Episode'].includes(type))return null;
 	const kind={Movie:'movie',Series:'series',Episode:'episode'}[type];
 	const name=clean(item.name).replace(/(?:\s*\(| - )(?:19\d{2}|20\d{2})\)?$/,'').trim();
+	const displayName=type==='Episode'?episodeDisplayName(name,item):name;
 	if(type==='Episode'&&!positive(item.series?.id))return null;
 	const logoId=positive(item.logo?.id)||(type==='Episode'?positive(item.series?.logo?.id):null);
 	const provider=providerLabel(item.providers)||'Dispatcharr';
-	return {Id:`dispatch-${kind}-${id}${type==='Episode'?'-'+positive(item.series.id):''}`,Name:name,Type:type,Source:'streamed',Provider:provider,ProductionYear:year,
+	return {Id:`dispatch-${kind}-${id}${type==='Episode'?'-'+positive(item.series.id):''}`,Name:displayName,Type:type,Source:'streamed',Provider:provider,ProductionYear:year,
 		Overview:clean(item.description).slice(0,12000),Genres:clean(item.genre).split(/[,/]/).map(x=>x.trim()).filter(Boolean),
 		RunTimeTicks:Math.max(0,Number(item.duration_secs)||0)*1e7,CommunityRating:Math.min(10,Math.max(0,Number(item.rating)||0))||undefined,
 		PremiereDate:item.air_date||item.custom_properties?.releaseDate||item.custom_properties?.release_date|| (type!=='Episode'&&year?`${year}-01-01`:undefined),DateCreated:item.created_at,

@@ -28,6 +28,10 @@ function section(startMarker, endMarker) {
 }
 
 const initSource = section('async function init() {', 'void init();');
+// Boot is split so the overlay retry can re-run auth. The two halves keep the
+// same ordering contracts the single init used to carry.
+const bootSource = section('async function bootAuthAndFeed() {', '// Everything that depends on the auth answer.');
+const wiringSource = section('async function bootPageWiring(access) {', 'async function init() {');
 const loadHomeFeedSource = section('async function loadHomeFeed(force = false, { internal = false } = {}) {', '// Continue watching uses a dedicated landscape resume card.');
 const refreshSource = section('async function refreshHomeFeedAvailability(', '// ---------------------------------------------------------------------------\n// Viewport stability helpers');
 const artworkSource = section('// Bounded artwork continuation (light route)', '// A single compact skeleton');
@@ -370,48 +374,48 @@ test('player Back/Close stays owned by playerNavigation', () => {
 
 test('the Home skeleton renders before the first bootstrap await', () => {
 	const skeleton = initSource.indexOf('if (isHomeView()) updateHomeSections();');
-	const firstAwait = initSource.indexOf('await capabilitiesRequest');
+	const firstAwait = initSource.indexOf('await bootAuthAndFeed();');
 	assert.notEqual(skeleton, -1);
 	assert.ok(skeleton < firstAwait, 'the skeleton is synchronous at the top of init');
 });
 
 test('capabilities and auth start together, then Home starts without waiting for status or libraries', () => {
-	const capabilities = initSource.indexOf("const capabilitiesRequest = api('/api/capabilities')");
-	const auth = initSource.indexOf("const accessRequest = (async () => await api('/api/auth/status'))()");
-	const firstAwait = initSource.indexOf('await capabilitiesRequest');
+	const capabilities = bootSource.indexOf("const capabilitiesRequest = api('/api/capabilities')");
+	const auth = bootSource.indexOf("const accessRequest = (async () => await api('/api/auth/status'))()");
+	const firstAwait = bootSource.indexOf('await capabilitiesRequest');
 	assert.ok(capabilities > -1 && auth > -1);
 	assert.ok(capabilities < firstAwait && auth < firstAwait, 'both requests start before either is awaited');
 
-	const trust = initSource.indexOf('trustBrowserProgress(access);');
-	const authReady = initSource.indexOf('homeFeedState.authReady = true;');
-	const favouritesRequest = initSource.indexOf('const favouritesRequest = serverFavouritesRequired');
-	const startHome = initSource.indexOf('loadHomeFeeds();');
-	const favouritesAwait = initSource.indexOf('await favouritesRequest');
-	const statusAwait = initSource.indexOf("await api('/api/status')");
-	const librariesAwait = initSource.indexOf("await api('/api/libraries')");
+	const trust = bootSource.indexOf('trustBrowserProgress(access);');
+	const authReady = bootSource.indexOf('homeFeedState.authReady = true;');
+	const favouritesRequest = bootSource.indexOf('const favouritesRequest = serverFavouritesRequired');
+	const startHome = bootSource.indexOf('loadHomeFeeds();');
+	const favouritesAwait = bootSource.indexOf('await favouritesRequest');
 	assert.ok(trust > -1 && trust < startHome, 'personalized state is trusted before the feed starts');
 	assert.ok(authReady > -1 && authReady < startHome);
 	assert.ok(favouritesRequest > -1 && favouritesRequest < startHome, 'the favourites read starts before Home');
 	assert.ok(startHome > -1 && startHome < favouritesAwait, 'Home starts without awaiting favourites itself');
-	assert.ok(startHome < statusAwait, 'Home does not wait for /api/status');
-	assert.ok(startHome < librariesAwait, 'Home does not wait for /api/libraries');
-	assert.match(initSource, /homeFavouritesRequest = favouritesRequest;/);
+	// /api/status and /api/libraries are wired only after the bootstrap settles.
+	assert.match(wiringSource, /await api\('\/api\/status'\)/);
+	assert.match(wiringSource, /await api\('\/api\/libraries'\)/);
+	assert.ok(appJs.indexOf('await bootPageWiring(access)') > appJs.indexOf('async function bootAuthAndFeed()'), 'wiring runs after the auth bootstrap');
+	assert.match(bootSource, /homeFavouritesRequest = favouritesRequest;/);
 	assert.match(loadHomeFeedSource, /if \(serverFavouritesRequired && !sharedFavourites && homeFavouritesRequest\) \{/);
 	assert.match(loadHomeFeedSource, /if \(!homeFeedState\.authReady\) return;/);
 });
 
 test('favourites stay behind auth and the feed is posted once with that context', () => {
-	const auth = initSource.indexOf("await api('/api/auth/status')");
-	const favourites = initSource.indexOf('const favouritesRequest = serverFavouritesRequired');
+	const auth = bootSource.indexOf("await api('/api/auth/status')");
+	const favourites = bootSource.indexOf('const favouritesRequest = serverFavouritesRequired');
 	assert.ok(auth > -1 && favourites > auth, 'favourites are requested only after auth');
-	assert.equal((initSource.match(/void loadHomeFeed\(true\);/g) || []).length, 1, 'one conditional reconcile, never an unconditional second fetch');
-	assert.match(initSource, /if \(feedStartedWithoutFavourites && favourites\) void loadHomeFeed\(true\);/);
+	assert.equal((bootSource.match(/void loadHomeFeed\(true\);/g) || []).length, 1, 'one conditional reconcile, never an unconditional second fetch');
+	assert.match(bootSource, /if \(feedStartedWithoutFavourites && favourites\) void loadHomeFeed\(true\);/);
 	assert.match(loadHomeFeedSource, /if \(homeFeedState\.queued\) \{\n\t\t\t\tconst queuedInternal = homeFeedState\.queuedInternal;\n\t\t\t\thomeFeedState\.queued = false;\n\t\t\t\thomeFeedState\.queuedInternal = false;\n\t\t\t\tvoid loadHomeFeed\(true, \{ internal: queuedInternal \}\);/);
 });
 
 test('non-Home ?view= deep links keep their existing mapping', () => {
-	assert.match(initSource, /if\(view==='nonstop'\)selectLibrary\('dispatch-247'\)/);
-	assert.match(initSource, /else if\(\['movies','tvshows'\]\.includes\(view\)\)\{const library=state\.libraries\.find\(item=>item\.CollectionType===view\)/);
-	assert.match(initSource, /else void loadItems\(\);/);
+	assert.match(wiringSource, /if\(view==='nonstop'\)selectLibrary\('dispatch-247'\)/);
+	assert.match(wiringSource, /else if\(\['movies','tvshows'\]\.includes\(view\)\)\{const library=state\.libraries\.find\(item=>item\.CollectionType===view\)/);
+	assert.match(wiringSource, /else void loadItems\(\);/);
 	assert.match(appJs, /function applySameDocumentView\(view\) \{/);
 });

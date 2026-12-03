@@ -5,19 +5,25 @@ import express from 'express';
 import { installAppUpdates } from './app-updates.mjs';
 import { downloadOptions, downloadQuality } from './download-options.mjs';
 import { createDownloadLimit, downloadOwner } from './download-limit.mjs';
+import { createPlayAttempts } from './play-attempts.mjs';
 import { createServerHealth } from './server-health.mjs';
 import { orderedEpisodes, followingEpisode } from './episode-order.mjs';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { installAuth } from './auth.mjs';
-import { createActivity } from './activity.mjs';
+import { installAgent } from './agent-gateway.mjs';
+import { createAgentClient } from './agent-client.mjs';
+import { installAgentMcp } from './agent-mcp.mjs';
+import { createAgentTools } from './agent-tools.mjs';
+import { createActivity, createLiveSwitchMonitor, LIVE_SWITCH_POLL_MS } from './activity.mjs';
 import { remoteAccessStatus } from './tunnel.mjs';
 import { issueCastTicket, validCastTicket, castPath } from './cast.mjs';
 import { createHomeNetwork } from './home-network.mjs';
+import { createUpstreamStatus } from './upstream-status.mjs';
 import { createLiveGuide } from './live-tv.mjs';
 import { installSeerr, mediaView } from './seerr.mjs';
 import { createGlobalSearch } from './global-search.mjs';
@@ -43,26 +49,27 @@ import { subtitleChoice, englishSubtitle } from './subtitle-choice.mjs';
 import { createSubtitleLookup, downloadedSubtitleIndex } from './subtitle-lookup.mjs';
 import { createDispatcharr, findChannelForArtwork, channelLogoUrl } from './dispatcharr.mjs';
 import { createDispatcharrGuide, channelView } from './dispatcharr-guide.mjs';
+import { installXmltvGuide } from './guide-xmltv.mjs';
 import { createSportListings, londonDayKey } from './sport-listings.mjs';
 import { createLiveSportOntv, KNOWN_SPORTS, mergeSportRails, applySportSettings } from './livesportontv.mjs';
 import { createSportSettings } from './sport-settings.mjs';
 import {createCatchup} from './catchup.mjs';
 import {createBroadcastResume} from './broadcast-resume.mjs';
 import {createCatchupPlayer} from './catchup-player.mjs';
-import { createDirectPlayer, mediaFile } from './dispatcharr-player.mjs';
+import { createDirectPlayer, mediaFile, createMediaDeadline, readBoundedStream, MEDIA_OPEN_TIMEOUT_MS, MEDIA_BODY_IDLE_MS, MEDIA_PLAYLIST_LIMIT_BYTES } from './dispatcharr-player.mjs';
 import { createDirectSessionCleanup } from './direct-session.mjs';
 import { sanitizeCapabilities } from './capabilities.mjs';
 import { createUsbExport, installUsbExport, adminAllowed } from './usb-export.mjs';
 import { createUsbHelperClient } from './usb-helper-client.mjs';
-import { createVodLibrary, providerLabel, selectProvider } from './vod-library.mjs';
+import { createVodLibrary, createVodSourceFailures, loadVodSourceCandidates, providerLabel, shouldFailoverVod, startVodSources, vodSourceKey } from './vod-library.mjs';
 import { createVodMetadata } from './vod-metadata.mjs';
 import { buildHomeFeed, homeVisibleItems, seriesResumeTarget, viewerHomeContext } from './home-feed.mjs';
-import { createHomeContinue } from './home-continue.mjs';
+import { createHomeContinue, CONTINUE_MAX_AGE_DAYS } from './home-continue.mjs';
 import { createCatalogueSnapshot, createHomeEpisodeLookup, parseAnchors, parseSeriesIds, REQUEST_TIMEOUT_MS, untilDeadline } from './home-episodes.mjs';
 import { createTrendingPreload } from './trending-preload.mjs';
 import { createCacheJobs } from './cache-jobs.mjs';
 import { createOwnerSession } from './owner-session.mjs';
-import { installQbittorrentRoutes } from './qbittorrent.mjs';
+import { createQbittorrent, installQbittorrentRoutes } from './qbittorrent.mjs';
 import { rankSimilarCandidates, similarLimit, similarView } from './similar-titles.mjs';
 import { trailerView } from './trailers.mjs';
 import { createNonstopMetadata } from './nonstop-metadata.mjs';
@@ -80,7 +87,7 @@ import { createPublicAssetCdn, normalizePublicAssetOrigin } from './public-asset
 import { createArtworkCdn, normalizeArtworkCdnOrigin } from './artwork-cdn.mjs';
 import { createMaintenance, MAINTENANCE_MESSAGE } from './maintenance.mjs';
 import { createArtworkOrigin } from './artwork-origin.mjs';
-import { isLocalOrHome, rewriteArtworkResponse } from './artwork-routing.mjs';
+import { isLocalOrHome, isLocalRequest, rewriteArtworkResponse } from './artwork-routing.mjs';
 import { createLibraryImageHandler } from './library-image.mjs';
 import { createJellyfinAdmin } from './jellyfin-admin.mjs';import { createHomeArtwork, homeArtworkCandidates } from './home-artwork.mjs';
 
@@ -131,6 +138,22 @@ const subtitleLookup=createSubtitleLookup({directory:process.env.AUTH_DIR||path.
 const vodPlayer = createVodPlayer({open:(source,options)=>source.type==='local'?fetch(new URL(source.route,upstream),{headers:{...headers(),...(options.range?{Range:options.range}:{})},redirect:'error',signal:options.signal}):source.type==='recording'?dispatcharr.recordingFile(source.id,options):dispatcharr.stream(source,options),close:(token,source)=>['recording','local'].includes(source.type)?Promise.resolve():dispatcharr.stopStream(token)});
 const recordings = createRecordings({dispatcharr,guide:dispatcharrGuide});
 const sessions = new Map();
+const liveSwitchMonitor = createLiveSwitchMonitor({ sessions, readStats: readLiveSwitchStats });
+async function readLiveSwitchStats(signal) {
+	const file = path.join(process.env.AUTH_DIR || path.join(root, 'auth-data'), 'dispatcharr.json');
+	const { key } = JSON.parse(readFileSync(file, 'utf8'));
+	if (typeof key !== 'string' || !key) return null;
+	const response = await fetch(new URL('/proxy/stats/', dispatcharr.origin), {
+		headers: { 'X-API-Key': key, Authorization: 'ApiKey ' + key },
+		redirect: 'error',
+		signal
+	});
+	if (!response.ok) {
+		await response.body?.cancel();
+		return null;
+	}
+	return JSON.parse(await readLimitedText(response, 1024 * 1024));
+}
 const downloadLimit = createDownloadLimit();
 const instanceId = randomUUID();
 const localPlaybackOrigin = new URL(process.env.LOCAL_PLAYBACK_ORIGIN || 'http://127.0.0.1:8082').origin;
@@ -197,7 +220,7 @@ if (artworkCdn.enabled) app.use((req, res, next) => {
 	const originalJson = res.json.bind(res);
 	res.json = body => {
 		if (!body || typeof body !== 'object' || res.headersSent || res.writableEnded) return originalJson(body);
-		rewriteArtworkResponse(body, { cdn: artworkCdn, local: isLocalOrHome(req), resolvers: artworkResolvers,
+		rewriteArtworkResponse(body, { cdn: artworkCdn, local: isLocalRequest(req), resolvers: artworkResolvers,
 			authorize: item => mayMintArtwork(req, item),
 			// Version local /images URLs from the trusted image tag, and let the
 			// private mint memo reuse a live URL only inside this viewer's scope.
@@ -331,14 +354,34 @@ app.get('/api/maintenance', (req, res) => {
 	res.set('Cache-Control', 'no-store');
 	res.json({ ...maintenance.read(), message: MAINTENANCE_MESSAGE });
 });
+// Dispatcharr pulls this XMLTV feed as an EPG source without a viewer session,
+// so it is registered before the auth gate. The route is LAN-only (local entry
+// port, private peer address, no forwarded headers) and, when GUIDE_TOKEN is
+// set, also requires ?token=…; it carries no credentials or stream URLs. It
+// also survives maintenance on purpose: an EPG source must keep refreshing
+// while the viewer UI is closed.
+installXmltvGuide(app, { guide: dispatcharrGuide, channels: () => dispatcharr.channels(), localPort: Number(process.env.PORT || 8082), token: process.env.GUIDE_TOKEN || '' });
+let agentTools = null;
+installAgentMcp(app, {
+	token: process.env.AGENT_TOOL_TOKEN || '',
+	resolve: () => agentTools,
+	version: serverRelease.version,
+	audit: (event, meta) => activity.record(event, { ip: 'agent', browser: 'opencode' }, meta || {})
+});
+// One honest answer about the outside world, shared by /api/status and
+// /api/capabilities. Both upstreams track their own state already, so this
+// adds no request of its own.
+const upstreamStatus = createUpstreamStatus({ homeNetwork, dispatcharr, isLive: () => Boolean(features.live) });
 const auth = installAuth(app, {
-	installationCapabilities: {...features,managedInstallation:process.env.HOMELAB==='1',publicOrigin:process.env.PUBLIC_ORIGIN||'',assetCdnOrigin:artworkCdnOrigin||assetCdnOrigin||''},
+	installationCapabilities: {...features,playAttemptId:true,managedInstallation:process.env.HOMELAB==='1',publicOrigin:process.env.PUBLIC_ORIGIN||'',assetCdnOrigin:artworkCdnOrigin||assetCdnOrigin||''},
+	upstreamStatus,
 	audit: activity,
 	uploadLimit,playbackDefaults,pausedTimeout,accountLimits,remoteControls,serverHealth,
 	validShareOwner: shares.validOwner,
 	instanceId,
 	localPlaybackOrigin,
 	tunnelStatus: async () => ({ ...await remoteAccessStatus(process.env.PUBLIC_ORIGIN || '', process.env.QUICK_TUNNEL_METRICS || 'http://quick-tunnel:2000'), homeAccess: homeNetwork.status() }),
+	publicOriginAliases: process.env.PUBLIC_ORIGIN_ALIASES || '',
 	homeNetwork,
 	homeScope: req => authHomeScopeFingerprint(req),
 	homeTrustedProxy: process.env.HOME_TRUSTED_PROXY || '',
@@ -360,7 +403,7 @@ const auth = installAuth(app, {
 // blocked). Only an admin app, or an owner session away from the local entry,
 // bypasses maintenance. The local settings surface stays usable so the switch
 // can always be reached, along with the static assets it needs.
-const LOCAL_ADMIN_SURFACE = /^\/(?:settings|people|apps|login|api\/maintenance|api\/auth|api\/apps|api\/people)(?:\/|$)/;
+const LOCAL_ADMIN_SURFACE = /^\/(?:settings|people|apps|login|agent(?:\.html)?|api\/maintenance|api\/auth|api\/apps|api\/people|api\/agent)(?:\/|$)/;
 const STATIC_ASSET = /\.(?:js|css|png|webp|svg|ico|woff2?)$/i;
 app.use(maintenance.middleware({
 	classify: req => (auth.isLocal(req) || auth.isHome(req)) ? 'local' : 'remote',
@@ -395,6 +438,22 @@ app.post('/api/maintenance', (req, res) => {
 		}
 	}
 	res.json({ ...state, message: MAINTENANCE_MESSAGE });
+});
+
+// Optional OpenCode assistant. The page and API sit behind the existing auth
+// gate and the maintenance middleware above. OpenCode itself is never
+// published: it listens on loopback or the private compose network only.
+installAgent(app, {
+	directory: process.env.AUTH_DIR || path.join(root, 'auth-data'),
+	publicDirectory: path.join(root, 'public'),
+	publicOrigin: process.env.PUBLIC_ORIGIN || '',
+	workspace: process.env.AGENT_WORKSPACE || '/srv/tellybox-agent/workspace',
+	envDisabled: process.env.AGENT_ENABLED === '0',
+	client: createAgentClient({
+		url: process.env.AGENT_URL || 'http://127.0.0.1:49374',
+		password: process.env.AGENT_PASSWORD || ''
+	}),
+	fullFamily: false
 });
 
 app.use((req, res, next) => {
@@ -542,6 +601,53 @@ async function discoveryLibrary(genres) {
 const seerr=installSeerr(app, { configPath: path.join(path.dirname(configPath), 'seerr.json'), audit: activity.record, enrich:async items=>vodLibrary.availability(await insights.enrich(items)), library:discoveryLibrary,
 	discoverBusy: () => backgroundBusy(),
 	discoverCachePath: path.join(process.env.CATALOGUE_CACHE_DIR || process.env.AUTH_DIR || path.join(root,'auth-data'),'discover-public-cache.json') });
+// The typed read surface is created after Seerr and Dispatcharr exist. The MCP
+// door above resolves it lazily, so the route can be registered before the auth
+// gate without exposing anything to a browser.
+const agentAuthDirectory = process.env.AUTH_DIR || path.join(root, 'auth-data');
+agentTools = createAgentTools({
+	version: serverRelease.version,
+	authDirectory: agentAuthDirectory,
+	jelly,
+	seerr,
+	seerrConfigured: existsSync(path.join(path.dirname(configPath), 'seerr.json')),
+	seerrFile: path.join(path.dirname(configPath), 'seerr.json'),
+	activity,
+	uploadLimit,
+	relayStatus: async () => remoteAccessStatus(process.env.PUBLIC_ORIGIN || '', process.env.QUICK_TUNNEL_METRICS || 'http://quick-tunnel:2000'),
+	qbittorrent: createQbittorrent({ file: path.join(agentAuthDirectory, 'qbittorrent.json') }),
+	dispatcharr,
+	arrFile: process.env.AGENT_ARR_FILE || path.join(agentAuthDirectory, 'arr.json'),
+	insightsFile: process.env.AGENT_INSIGHTS_FILE || path.join(path.dirname(configPath), 'insights.json'),
+	mediaRoot: process.env.AGENT_MEDIA_ROOT || '/media',
+	downloadRoot: process.env.AGENT_DOWNLOAD_ROOT || '',
+	backupRoot: process.env.AGENT_BACKUP_ROOT || '',
+	logFiles: {
+		tellybox: process.env.AGENT_LOG_TELLYBOX || '',
+		jellyfin: process.env.AGENT_LOG_JELLYFIN || '',
+		dispatcharr: process.env.AGENT_LOG_DISPATCHARR || '',
+		qbittorrent: process.env.AGENT_LOG_QBITTORRENT || '',
+		sonarr: process.env.AGENT_LOG_SONARR || '',
+		radarr: process.env.AGENT_LOG_RADARR || '',
+		prowlarr: process.env.AGENT_LOG_PROWLARR || '',
+		bazarr: process.env.AGENT_LOG_BAZARR || ''
+	},
+	audit: (tool, meta) => activity.record('agent_tool', { ip: 'agent', browser: 'opencode' }, {
+		tool,
+		rows: meta?.rows,
+		configured: meta?.configured,
+		...(meta?.write === true ? { write: true } : {}),
+		...(meta?.preview === true ? { preview: true } : {}),
+		...(typeof meta?.action === 'string' ? { action: meta.action } : {}),
+		...(typeof meta?.hash === 'string' ? { hash: meta.hash } : {}),
+		...(typeof meta?.name === 'string' ? { name: meta.name } : {}),
+		...(typeof meta?.mediaType === 'string' ? { mediaType: meta.mediaType } : {}),
+		...(Number.isSafeInteger(meta?.mediaId) ? { mediaId: meta.mediaId } : {}),
+		...(Array.isArray(meta?.seasons) ? { seasons: meta.seasons } : {}),
+		...(typeof meta?.created === 'boolean' ? { created: meta.created } : {}),
+		...(Number.isSafeInteger(meta?.mbps) ? { mbps: meta.mbps } : {})
+	})
+});
 app.get('/api/coming-soon', async (req, res) => {
 	res.set('Cache-Control', 'no-store');
 	const upcoming = await insights.upcoming();
@@ -830,13 +936,27 @@ const vodLibrary=createVodLibrary({dispatcharr,metadata:vodMetadata,file:path.jo
 // plus VOD-only episodes) and only a library miss costs one scoped ParentId
 // query. Upstream calls share one process-wide admission cap.
 const homeEpisodeLookup=createHomeEpisodeLookup({jelly,userId:()=>connection().userId,library:vodLibrary});
+// Continue drops an unfinished title once it has not been resumed for this many
+// days. The owner default lives in home-continue.mjs; CONTINUE_MAX_AGE_DAYS can
+// override it, 0 disables the age rule, and any other value is clamped to
+// 1-365 so a typo cannot silently empty or freeze the rail.
+function continueMaxAgeDays(value=process.env.CONTINUE_MAX_AGE_DAYS){
+	if(value===undefined||value===null||value==='')return CONTINUE_MAX_AGE_DAYS;
+	const days=Number(value);
+	// A typo keeps the owner default instead of silently disabling the rule.
+	if(!Number.isFinite(days))return CONTINUE_MAX_AGE_DAYS;
+	if(days===0)return 0;
+	return Math.max(1,Math.min(365,Math.round(days)));
+}
+const continueAgeDays=continueMaxAgeDays();
 // Exact unfinished episodes for Continue watching. It reuses the same bounded
 // per-series lookup, shared admission and one deadline as the episode rail;
 // it never enumerates the episode library.
 // The single-item reader is admitted by the shared process-wide gate inside
 // home-continue.mjs. Do NOT pre-wrap it in untilDeadline: the active slot must
 // stay held until the real upstream settles, not until the caller's deadline.
-const homeContinue=createHomeContinue({lookup:homeEpisodeLookup, resolve:(id)=>vodLibrary.item(id)});
+const homeContinue=createHomeContinue({lookup:homeEpisodeLookup, resolve:(id)=>vodLibrary.item(id),
+	maxAgeDays:continueAgeDays});
 // Remote visibility needs the catalogue, not one full merge per request. The
 // snapshot holds catalogue data only; each viewer's allowance is still checked
 // per request and per episode below.
@@ -1111,7 +1231,8 @@ async function serveDeferredHome(req, res, { body, shared, memoKey }) {
 		const scope = homeViewerScope(req, body, { catalogue, shared });
 		const build = items => buildHomeFeed({ items, taste: body.taste, favourites: body.favourites,
 			watched: scope.watched, progress: scope.progress, history: scope.history,
-			continueWatched: scope.context.watched, episodeContinue: [], episodeSeriesIds: [], continueUpdated: {} });
+			continueWatched: scope.context.watched, continueMaxAgeDays: continueAgeDays,
+			episodeContinue: [], episodeSeriesIds: [], continueUpdated: {} });
 		const result = await buildPlayableHomeFeed({ items: scope.context.items, build, timing, pass: 1,
 			deadlineMs: Math.min(HOME_FEED_DEADLINE_MS, homeDeadline - Date.now()) });
 		mark('feedMs');
@@ -1203,7 +1324,7 @@ app.post('/api/web/home', async (req, res) => {
 			return value;
 		});
 		const provisionalBuild = items => buildHomeFeed({ items, taste: body.taste, favourites: body.favourites, watched, progress, history,
-			continueWatched: context.watched,
+			continueWatched: context.watched, continueMaxAgeDays: continueAgeDays,
 			episodeContinue: [], episodeSeriesIds: [], continueUpdated: {} });
 		const [provisional, continueWatching] = await Promise.all([
 			buildPlayableHomeFeed({ items: context.items, build: provisionalBuild, timing, pass: 1,
@@ -1215,7 +1336,7 @@ app.post('/api/web/home', async (req, res) => {
 		// attempted above are not waited on again; the cached-state refresh inside
 		// the builder keeps any series Continue just proved available.
 		const build = items => buildHomeFeed({ items, taste: body.taste, favourites: body.favourites, watched, progress, history,
-			continueWatched: context.watched,
+			continueWatched: context.watched, continueMaxAgeDays: continueAgeDays,
 			episodeContinue: continueWatching.episodes, episodeSeriesIds: continueWatching.seriesIds,
 			continueUpdated: continueWatching.updates });
 		const result = await buildPlayableHomeFeed({ items: context.items, build, timing, pass: 2,
@@ -1316,7 +1437,7 @@ app.post('/api/web/home/continue', async (req, res) => {
 		// Only the Continue row: this route never verifies or returns other rails.
 		const feed = buildHomeFeed({ items: scope.context.items, taste: body.taste, favourites: body.favourites,
 			watched: scope.watched, progress: scope.progress, history: scope.history,
-			continueWatched: scope.context.watched,
+			continueWatched: scope.context.watched, continueMaxAgeDays: continueAgeDays,
 			episodeContinue: continueWatching.episodes, episodeSeriesIds: continueWatching.seriesIds,
 			continueUpdated: continueWatching.updates });
 		const row = homeContinueRow(feed);
@@ -1783,6 +1904,7 @@ app.get('/api/web/tmdb-art/:type/:id/:kind',async(req,res)=>{
 	return sendTmdbArtwork(res,type,id,kind);
 });
 const vodSources=new Map();
+const vodSourceFailures=createVodSourceFailures();
 const providerLabels=new Map();
 const PROVIDER_LOOKUP_TIMEOUT_MS = 2500;
 async function providerRecords(raw) {
@@ -1807,28 +1929,23 @@ async function providerNameFor(id) {
 	if(providerLabels.size>500)providerLabels.delete(providerLabels.keys().next().value);
 	return value;
 }
-async function vodSource(id) {
+async function vodSourceCandidates(id) {
 	const hit=vodSources.get(id);if(hit&&Date.now()-hit.time<300000)return hit.value;
 	const raw=await vodLibrary.raw(id);
 	if(!['Movie','Episode'].includes(raw.type))throw Object.assign(Error('Choose a film or episode to play.'),{status:400});
-	let account,streamId,provider='Dispatcharr';
-	// Provider lookup is a display/route hint only. A provider API failure must
-	// never prevent playback through the existing Dispatcharr UUID route.
-	try{
-		const records=await providerRecords(raw);
-		const chosen=selectProvider(records);
-		if(chosen){
-			provider=providerLabel([chosen])||provider;
-			if(raw.type==='Movie'){account=Number(chosen.m3u_account?.id);streamId=chosen.stream_id;}
-		}
-	}catch{}
-	const value={type:raw.type==='Movie'?'movie':'episode',uuid:raw.data.uuid,account,streamId,provider};
+	const value=await loadVodSourceCandidates(raw,providerRecords);
 	vodSources.set(id,{time:Date.now(),value});if(vodSources.size>200)vodSources.delete(vodSources.keys().next().value);
 	return value;
 }
+async function vodSource(id) {
+	// Keep the historical single-source contract: the highest-priority provider
+	// candidate, or the account-less UUID route when no provider is known.
+	const candidates=await vodSourceCandidates(id);
+	return candidates[0];
+}
 
 app.get('/api/status', (req, res) => {
-	res.json({ connected: features.library || features.live, name: 'Tellybox HomeLab', features });
+	res.json({ connected: features.library || features.live, name: 'Tellybox HomeLab', features, upstream: upstreamStatus() });
 });
 
 app.get('/api/libraries', async (req, res) => {
@@ -2053,7 +2170,7 @@ app.get('/api/items', async (req, res) => {
 	}
 	let data;
 	if (req.query.type === 'livetv') {
-		data = await jelly(`/LiveTv/Channels?UserId=${connection().userId}&AddCurrentProgram=true&Limit=1000`);
+		data = await jelly(`/LiveTv/Channels?UserId=${connection().userId}&AddCurrentProgram=true&Limit=2000`);
 		if (req.query.search) {
 			const term = String(req.query.search).toLowerCase();
 			data.Items = data.Items.filter(item => `${item.Name} ${item.CurrentProgram?.Name || ''}`.toLowerCase().includes(term));
@@ -2154,12 +2271,15 @@ async function sendDownload(req, res, browserEpisode = false) {
 	const controller = new AbortController();
 	const abort = () => controller.abort(); res.on('close', abort);
 	if (res.destroyed) controller.abort();
-	const timer = setTimeout(abort, 45000);
+	// The open deadline covers headers only; the body gets its own idle deadline
+	// that is re-armed per chunk inside sendMedia().
+	const guard = createMediaDeadline({ controller, res });
+	guard.open(45000);
 	try {
 		const query = new URLSearchParams({ Static: quality ? 'false' : 'true', MediaSourceId: source.Id });
 		if (quality) for (const [key,value] of Object.entries({ VideoCodec:'h264', AudioCodec:'aac', VideoBitRate:quality.bitrate-192000, AudioBitRate:192000, MaxAudioChannels:2, MaxWidth:quality.width, EnableAutoStreamCopy:false, AllowVideoStreamCopy:false, AllowAudioStreamCopy:false, PlaySessionId:encodingId, DeviceId:encodingId, Context:'Streaming' })) query.set(key, String(value));
 		const response = await fetch(new URL(`/Videos/${item.Id}/stream.${container}?${query}`, upstream), { method: req.method, redirect: 'error', signal: controller.signal, headers: { ...headers('jserver-download'), ...(range ? { Range: range } : {}) } });
-		clearTimeout(timer);
+		guard.clearOpen();
 		res.status(response.status);
 		for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges']) if (response.headers.has(name)) res.setHeader(name, response.headers.get(name));
 		if (!response.ok) { await response.body?.cancel(); return res.end(); }
@@ -2175,16 +2295,22 @@ async function sendDownload(req, res, browserEpisode = false) {
 		activity.beginDownload(encodingId, req.jserverViewer, item, { type: browserEpisode ? 'browser_download' : 'app_download',
 			offset: contentRange ? Number(contentRange[1]) : 0, totalBytes: contentRange ? Number(contentRange[2]) : Number(response.headers.get('content-length')) || 0,
 			mediaRoute: auth.isLocal(req) ? 'local' : 'remote', quality: quality?.label || 'Original file' });
-		await sendMedia(response.body, req, res, controller.signal, bytes => activity.downloadProgress(encodingId, bytes));
+		guard.touch();
+		await sendMedia(response.body, req, res, controller.signal, bytes => activity.downloadProgress(encodingId, bytes), guard);
 	} catch (error) {
-		if (!controller.signal.aborted) {
+		if (guard.timedOut) {
+			// An internal deadline always ends the response, even before headers.
+			if (!res.headersSent) res.status(504).json({ error: 'The download timed out. Please retry.' });
+			else if (!res.writableEnded) res.destroy();
+		} else if (!controller.signal.aborted) {
 			if (!res.headersSent) res.status(502).json({ error: 'Download interrupted. Please retry.' });
 			else res.destroy(error);
 		}
 	} finally {
+		guard.close();
 		finishDownload();
 		activity.endDownload(encodingId);
-		clearTimeout(timer); res.off('close', abort);
+		res.off('close', abort);
 		if (quality) await fetch(new URL('/Videos/ActiveEncodings?' + new URLSearchParams({ deviceId:encodingId, playSessionId:encodingId }), upstream), { method:'DELETE', headers:headers(), signal:AbortSignal.timeout(5000) }).catch(() => {});
 	}
 }
@@ -2222,7 +2348,28 @@ export function rewritePlaylist(text, base, session, ticket = '') {
 	}).join('\n');
 }
 
-app.post('/api/play', preparePlayback);
+app.post('/api/play', createPlayAttempts({
+	prepare: preparePlayback,
+	sessionFor(id) {
+		const session = sessions.get(id);
+		if (!session || session.stopping) return;
+		const lease = session.relayLeaseId && relayMediaService.leases.get(session.relayLeaseId);
+		if (session.relayLeaseId && (!lease || lease.revoked || lease.stopped)) return;
+		return { session, revision: session.playAttemptRevision, generation: lease?.generation };
+	},
+	checkReplay(req, session) {
+		const viewer = auth.viewerAccount(req.jserverViewer);
+		const current = auth.resolveApp(req);
+		if (current?.owner !== req.jserverOwner || current.role !== req.jserverApp.role || viewer.personId !== req.jserverViewer.personId) {
+			throw Object.assign(new Error('Please sign in again.'), { status: 401 });
+		}
+		remoteControls.guard(viewer, session || { itemId: req.body.id });
+		accountLimits.guard(viewer, req.body.download === true);
+		// A LAN preparation had no remote reservation. If its retry finishes
+		// on the public route, acquire for this same session before giving it out.
+		if (session && !session.download && !viewer.local && !viewer.home) sessionLimits.acquire(session.id, viewer, { admin: isAdmin(req) });
+	}
+}));
 async function lookupEnglish(item,{release='',fingerprint='',duration=0}={}) {
 	if(!['Movie','Episode'].includes(item.Type)||(await subtitleLookup.status()).enabled!==true)return null;
 	let series;
@@ -2233,6 +2380,49 @@ async function lookupEnglish(item,{release='',fingerprint='',duration=0}={}) {
 	return subtitleLookup.lookup({item,series,release,fingerprint,duration});
 }
 function relayClientUnsupported(req){return req.body?.relayMedia!==true;}
+// A live channel the provider will not open is a real playback failure, so it
+// gets its own counter: `failed` reports sign-in failures only and `playFailed`
+// counts these typed refusals. Exactly one entry is written per logical play
+// attempt from the route's own failure. A relay worker projects the same
+// channel-open refusal through its control boundary as a 503, so the category
+// comes from the classified worker error, never from the HTTP status alone.
+// Capacity, authentication and worker-unavailability refusals are separate
+// categories and are never recorded as a channel fault. The record holds no
+// token, upstream URL, worker text or response body, and a failing write never
+// changes the answer the viewer already received.
+function notePlayFailure(req,id,{status=502,reason='channel_unavailable',category='channel_open_refused'}={}) {
+	if(req.jserverPlayFailureNoted)return;
+	req.jserverPlayFailureNoted=true;
+	try {
+		activity.record('play_failed',req.jserverViewer||{},{itemId:String(id).slice(0,120),status,reason,category});
+	} catch { /* Activity is advisory only. */ }
+}
+// Only a live channel refusal is a channel-open refusal. The direct Dispatcharr
+// path reports it as a 502 with our own message; the relay path has already
+// classified the untrusted worker answer at the control boundary. Everything
+// else (capacity, auth, worker unavailability, protocol faults) returns null.
+function playRefusal(error,id) {
+	if(!/^dispatch-live-[a-f0-9-]{36}$/i.test(String(id||'')))return null;
+	const status=Number(error?.status);
+	if(status===502&&/could not open this channel/i.test(String(error?.message||'')))return {status:502};
+	if(error?.workerCategory==='channel')return {status:Number.isFinite(status)?status:503};
+	return null;
+}
+// A preparation can outlive the pending screen reservation (tail probes,
+// subtitle lookup, relay prepare). Refresh it while the request is alive;
+// session-limits caps the total hold so a hung preparation still expires.
+function keepScreenPending(sessionId){
+	const timer=setInterval(()=>{try{sessionLimits.refresh(sessionId);}catch{}},15000);
+	timer.unref?.();
+	return ()=>clearInterval(timer);
+}
+// Media deadlines. The defaults match the previous open timeouts; the
+// environment override exists so the route-level stall tests run in
+// milliseconds instead of minutes.
+const MEDIA_OPEN_DEADLINE_MS = Number.parseInt(process.env.MEDIA_OPEN_TIMEOUT_MS, 10) || MEDIA_OPEN_TIMEOUT_MS;
+const MEDIA_IDLE_DEADLINE_MS = Number.parseInt(process.env.MEDIA_BODY_IDLE_MS, 10) || MEDIA_BODY_IDLE_MS;
+const MEDIA_PLAYLIST_MAX_BYTES = Number.parseInt(process.env.MEDIA_PLAYLIST_LIMIT_BYTES, 10) || MEDIA_PLAYLIST_LIMIT_BYTES;
+
 async function preparePlayback(req, res) {
 	remoteControls.guard(req.jserverViewer,{itemId:req.body.id});
 	accountLimits.guard(req.jserverViewer,req.body.download===true);
@@ -2243,8 +2433,12 @@ async function preparePlayback(req, res) {
 	const sessionId=randomUUID(),download=req.body.download===true;
 	// Reserve before any asynchronous preparation. The check and insert are one
 	// synchronous step, so simultaneous requests cannot both take the last screen.
-	// The reservation stays pending until the session is committed after insertion.
+	// The reservation stays pending until the play is published (see hold() below).
 	if(!download)sessionLimits.acquire(sessionId,req.jserverViewer,{admin:isAdmin(req),pending:true});
+	// Refresh the pending reservation while the request is genuinely preparing.
+	const stopHold=download?null:keepScreenPending(sessionId);
+	// A preparation that never settles must not keep its 15 s refresh timer alive.
+	if(!download&&typeof res.on==='function')res.on('close',()=>{try{stopHold&&stopHold();}catch{}});
 	try {
 		if (download) {
 			if (!req.jserverApp) return res.sendStatus(403);
@@ -2254,15 +2448,36 @@ async function preparePlayback(req, res) {
 			try { return await preparePlaybackContent(req, res, sessionId); }
 			finally { finish([...sessions.values()].some(session => session.downloadSlot === slot) && res.writableEnded && res.statusCode < 400); }
 		}
-		const result=await preparePlaybackContent(req, res, sessionId);
-		// A validation response before playback started must not hold a screen.
-		if(sessions.has(sessionId))sessionLimits.commit(sessionId);
-		else sessionLimits.release(sessionId);
+		let result;
+		try { result=await preparePlaybackContent(req, res, sessionId); }
+		finally { stopHold?.(); }
+		// A published session may only stay counted while a reservation is held.
+		// The pending entry can expire during a slow preparation, so re-acquire
+		// atomically; if that is refused, tear the session down (a relay lease is
+		// revoked) rather than leave it running uncounted.
+		if(sessions.has(sessionId)){
+			try {
+				await sessionLimits.hold(sessionId,req.jserverViewer,{admin:isAdmin(req),
+					onRefuse:async()=>{const session=sessions.get(sessionId);if(session)await stop(session,{relayRevoke:Boolean(session.relayLeaseId)}).catch(()=>{});}});
+			} catch (error) {
+				// The relay branches guard before publishing, so this is the rare
+				// non-relay expiry between publish and commit. The session is already
+				// torn down; there is no response left to change.
+				if(res.headersSent) return result;
+				throw error;
+			}
+		}else sessionLimits.release(sessionId);
 		return result;
 	} catch (error) {
 		const session=sessions.get(sessionId);
 		if(session)await stop(session).catch(()=>{});
 		sessionLimits.release(sessionId);
+		// A worker channel-open refusal arrives as a 503 after the control
+		// boundary classified it; the direct Dispatcharr refusal is a 502 with
+		// our own message. Both are one typed channel-open record per attempt.
+		const failingId=String(req.body.id||'');
+		const refusal=playRefusal(error,failingId);
+		if(refusal)notePlayFailure(req,failingId,refusal);
 		throw error;
 	}
 }
@@ -2287,8 +2502,9 @@ async function replaceRelayPlayback(req,res,existing){
 	if(Object.hasOwn(changes,'compatibility'))existing.relayParams={...existing.relayParams,compatibility:changes.compatibility};
 	if(changes.capabilities!==undefined)existing.relayCapabilities=changes.capabilities;
 	existing.relaySessionUrl=result.url;
+	existing.playAttemptRevision=Symbol();
 	pausedPlayback.clear(existing);
-	if(Number.isFinite(Number(result.position))&&Number(result.position)>=0)existing.position=Number(result.position);
+	if(Number.isFinite(Number(result.position))&&Number(result.position)>=0){const resumed=vodSessionPosition(result.position);existing.position=resumed.position;existing.positionMs=resumed.positionMs;}
 	relayMediaService.clientHeartbeat(existing.relayLeaseId);
 	activity.update(existing.id,{method:existing.playMethod,mediaRoute:'relay',routeSource:'lease',workerId:result.workerId,replaced:true,conversionReason});
 	return res.json({session:existing.id,url:result.url,kind:'hls',live:['live','nonstop'].includes(existing.relayMode),duration:result.duration||0,
@@ -2540,8 +2756,11 @@ async function prepareCatchup(req,res,sessionId){
 	if(features.relayMedia){
 		if(relayClientUnsupported(req))throw Object.assign(Error('This app version cannot use relay media. Update the app; main media was not used as a fallback.'),{status:409,code:'RELAY_CLIENT_UNSUPPORTED'});
 		const relay=await relayMediaService.prepare({session:{id:sessionId},viewer:req.jserverViewer,itemId:item.Id,mode:'catchup',
-			params:{channelId:channel.id,item},quality,position:Math.max(0,Number(req.body.position)||0),local:auth.isLocal(req),share:Boolean(req.jserverShare),onRelease:(id,detail)=>{sessionLimits.release(id);}});
+			params:{channelId:channel.id,item},quality,position:Math.max(0,Number(req.body.position)||0),local:auth.isLocal(req),share:Boolean(req.jserverShare),onRelease:(id,detail)=>{sessionLimits.release(id);if(sessions.get(id)?.relayLeaseId)sessions.delete(id);}});
 		if(!auth.validOwner(req.jserverOwner)||res.destroyed){await relayMediaService.stop(relay.leaseId,{acknowledged:false,reason:'owner_race'});return res.sendStatus(req.jserverShare?410:401);}
+		// A screen must be held before the URL is published; revoke the lease if not.
+		await sessionLimits.hold(sessionId,req.jserverViewer,{admin:isAdmin(req),
+			onRefuse:async()=>{await relayMediaService.revoke(relay.leaseId,'screen_unavailable').catch(()=>{});}});
 		const session={id:sessionId,admin:isAdmin(req),itemId:item.Id,owner:req.jserverOwner,updated:Date.now(),position:0,kind:'hls',playMethod:relay.method||'Relay',
 			relayLeaseId:relay.leaseId,relayWorkerId:relay.workerId,mediaRoute:'relay',routeSource:'lease',resource:'',relaySessionUrl:relay.url,relayMode:'catchup',relayParams:{channelId:channel.id,item},relayQuality:quality};
 		if(req.jserverShare){session.shareToken=req.jserverShareToken;session.shareExpires=req.jserverShare.expires;}
@@ -2550,10 +2769,16 @@ async function prepareCatchup(req,res,sessionId){
 		return res.json({session:session.id,url:relay.url,kind:'hls',live:false,duration:relay.duration||0,subtitleIndex:Number.isInteger(relay.subtitleIndex)?relay.subtitleIndex:-1,subtitles:relay.subtitles||[],audio:relay.audio||[],method:relay.method||'Relay',mediaRoute:'relay',routeSource:'lease',workerId:relay.workerId,position:relay.position||0,quality,
 			conversionReason:relayConversionReason(relay.method||'Relay',{catchup:true})});
 	}
-	const direct=await catchupPlayer.start(channel,item,Math.max(0,Number(req.body.position)||0),{quality});
+	const session={id:sessionId,admin:isAdmin(req),itemId:item.Id,owner:req.jserverOwner,updated:Date.now(),position:0,kind:'hls'};
+	session.viewer=req.jserverViewer;
+	const direct=await catchupPlayer.start(channel,item,Math.max(0,Number(req.body.position)||0),{quality,onStopped:()=>directSessionCleanup.finalize(session)});
+	if(directSessionCleanup.finalized(session)){
+		try{await direct.stop();}catch{}
+		return res.status(503).json({error:'This programme stopped while starting. Please try again.'});
+	}
 	if(!auth.validOwner(req.jserverOwner)||res.destroyed){await direct.stop();return res.sendStatus(401);}
-	const session={id:sessionId,admin:isAdmin(req),itemId:item.Id,owner:req.jserverOwner,updated:Date.now(),position:0,kind:'hls',playMethod:direct.method,direct,resource:Buffer.from('index.m3u8').toString('base64url')};
-	session.viewer=req.jserverViewer;sessions.set(session.id,session);activity.begin(session.id,req.jserverViewer,item,{purpose:'watch'});
+	Object.assign(session,{playMethod:direct.method,direct,resource:Buffer.from('index.m3u8').toString('base64url')});
+	sessions.set(session.id,session);activity.begin(session.id,req.jserverViewer,item,{purpose:'watch'});
 	res.json({session:session.id,url:directStreamLink(session,session.resource),kind:'hls',live:false,duration:direct.duration,subtitleIndex:-1,subtitles:[],audio:direct.audio,method:direct.method,quality:direct.quality,
 		conversionReason:relayConversionReason(direct.method,{catchup:true})});
 }
@@ -2569,8 +2794,11 @@ async function prepareDirectChannel(req,res,sessionId) {
 		if(relayClientUnsupported(req))throw Object.assign(Error('This app version cannot use relay media. Update the app; main media was not used as a fallback.'),{status:409,code:'RELAY_CLIENT_UNSUPPORTED'});
 		const relay=await relayMediaService.prepare({session:{id:sessionId},viewer:req.jserverViewer,itemId:req.body.id,mode:channel.nonstop?'nonstop':'live',
 			params:{channelId:channel.id,compatibility:Boolean(req.body.compatibility)},quality,audioIndex:req.body.audioIndex,position:Math.max(0,Number(req.body.position)||0),local:auth.isLocal(req),share:Boolean(req.jserverShare),
-			capabilities,onRelease:(id,detail)=>{sessionLimits.release(id);}});
+			capabilities,onRelease:(id,detail)=>{sessionLimits.release(id);if(sessions.get(id)?.relayLeaseId)sessions.delete(id);}});
 		if(!auth.validOwner(req.jserverOwner)||res.destroyed){await relayMediaService.stop(relay.leaseId,{acknowledged:false,reason:'owner_race'});return res.sendStatus(req.jserverShare?410:401);}
+		// A screen must be held before the URL is published; revoke the lease if not.
+		await sessionLimits.hold(sessionId,req.jserverViewer,{admin:isAdmin(req),
+			onRefuse:async()=>{await relayMediaService.revoke(relay.leaseId,'screen_unavailable').catch(()=>{});}});
 		const session={nonstop:Boolean(channel.nonstop),live:true,id:sessionId,admin:isAdmin(req),itemId:req.body.id,owner:req.jserverOwner,updated:Date.now(),position:0,kind:'hls',playMethod:relay.method||'Relay',
 			resource:'',relayLeaseId:relay.leaseId,relayWorkerId:relay.workerId,mediaRoute:'relay',routeSource:'lease',relaySessionUrl:relay.url,
 			relayMode:channel.nonstop?'nonstop':'live',relayParams:{channelId:channel.id,compatibility:Boolean(req.body.compatibility)},relayQuality:quality,relayCapabilities:capabilities};
@@ -2609,6 +2837,14 @@ async function prepareVod(req,res,sessionId) {
 	// default, which is also what the worker/player clamp to.
 	const quality=normalizeRelayQuality(recorded?'recording':'vod',req.body.quality);
 	const capabilities=req.body.capabilities===undefined?undefined:sanitizeCapabilities(req.body.capabilities);
+	const position=Math.max(0,Number(req.body.position)||0),failoverKey={owner:req.jserverOwner,itemId:req.body.id};
+	const sourceSwitch=req.body.sourceSwitch===true;
+	// A source-switch retry marks the exact source the last session used, even
+	// when that session was relayed and the main media route never saw the
+	// failure. A fresh play (not a retry) starts the order again; a resume keeps
+	// the sources already proven dead.
+	if(sourceSwitch)vodSourceFailures.markLast(failoverKey.owner,failoverKey.itemId);
+	else if(req.body.position===undefined||position===0)vodSourceFailures.reset(failoverKey.owner,failoverKey.itemId);
 	const item=recorded?await recordings.item(req.body.id):await vodLibrary.item(req.body.id);
 	if(item?.Source==='local'&&(item.IsMissing===true||(item.Type==='Series'&&Number(item.ChildCount)===0)))return res.status(409).json({error:'This local copy is not currently playable.'});
 	if(item?.Type==='Series'){
@@ -2618,17 +2854,40 @@ async function prepareVod(req,res,sessionId) {
 		if(availability.states.get(item.Id)!=='available')return res.status(409).json({error:'No playable episodes are available for this series yet.'});
 	}
 	if(recorded&&!item?.Playable)return res.status(409).json({error:'This recording is not ready to play yet. It will appear as ready when Dispatcharr finishes saving it.'});
-	const source=recorded?{type:'recording',id:item.RecordingId,provider:'Dispatcharr recording'}:await vodSource(req.body.id);
+	const candidates=recorded?[{type:'recording',id:item.RecordingId,provider:'Dispatcharr recording'}]:await vodSourceCandidates(req.body.id);
+	const sources=recorded?candidates:vodSourceFailures.filter(failoverKey.owner,failoverKey.itemId,candidates);
+	if(!sources.length)return res.status(409).json({error:'No other source is available for this title.',code:'VOD_SOURCES_EXHAUSTED',retry:false,position:Math.round(position/1000)});
+	let source=sources[0];
 	const lookupAvailable=!recorded&&(await subtitleLookup.status()).enabled;
 	if(features.relayMedia){
 		if(relayClientUnsupported(req))throw Object.assign(Error('This app version cannot use relay media. Update the app; main media was not used as a fallback.'),{status:409,code:'RELAY_CLIENT_UNSUPPORTED'});
-		const position=Math.max(0,Number(req.body.position)||0);
-		let relay=await relayMediaService.prepare({session:{id:sessionId},viewer:req.jserverViewer,itemId:req.body.id,mode:recorded?'recording':'vod',
-			params:recorded?{recordingId:item.RecordingId,compatibility:Boolean(req.body.compatibility)}:{type:source.type,uuid:source.uuid,account:source.account,streamId:source.streamId,provider:source.provider,
-				textSubtitles:req.body.textSubtitles===true,preferEnglishSubtitles:req.body.preferEnglishSubtitles===true,compatibility:Boolean(req.body.compatibility)},
-			quality,audioIndex:req.body.audioIndex,subtitleIndex:req.body.subtitleIndex,position,local:auth.isLocal(req),share:Boolean(req.jserverShare),
-			capabilities,onRelease:(id,detail)=>{sessionLimits.release(id);}});
+		let relay=null,relaySource=source;
+		// Fail over across the ordered provider candidates like the direct path.
+		// Only provider/input failures advance; compatibility, capability, auth and
+		// cancellation errors propagate. A started lease becomes the session.
+		for(let index=0;index<sources.length;index++){
+			source=sources[index];
+			// The relay worker keeps its historical source shape for this iteration:
+			// episode account/stream pinning belongs to the direct failover path only.
+			relaySource=!recorded&&item.Type==='Episode'?{type:source.type,uuid:source.uuid,provider:source.provider}:source;
+			try{
+				relay=await relayMediaService.prepare({session:{id:sessionId},viewer:req.jserverViewer,itemId:req.body.id,mode:recorded?'recording':'vod',
+					params:recorded?{recordingId:item.RecordingId,compatibility:Boolean(req.body.compatibility)}:{type:relaySource.type,uuid:relaySource.uuid,account:relaySource.account,streamId:relaySource.streamId,provider:relaySource.provider,
+						textSubtitles:req.body.textSubtitles===true,preferEnglishSubtitles:req.body.preferEnglishSubtitles===true,compatibility:Boolean(req.body.compatibility)},
+					quality,audioIndex:req.body.audioIndex,subtitleIndex:req.body.subtitleIndex,position,local:auth.isLocal(req),share:Boolean(req.jserverShare),
+					capabilities,onRelease:(id,detail)=>{sessionLimits.release(id);if(sessions.get(id)?.relayLeaseId)sessions.delete(id);}});
+				break;
+			}catch(error){
+				// manager.prepare settles and stops a failed lease itself; there is no
+				// started lease to clean up here.
+				relay=null;
+				if(index===sources.length-1||!shouldFailoverVod(error))throw error;
+			}
+		}
 		if(!auth.validOwner(req.jserverOwner)||res.destroyed){await relayMediaService.stop(relay.leaseId,{acknowledged:false,reason:'owner_race'});return res.sendStatus(req.jserverShare?410:401);}
+		// A screen must be held before the URL is published; revoke the lease if not.
+		await sessionLimits.hold(sessionId,req.jserverViewer,{admin:isAdmin(req),
+			onRefuse:async()=>{await relayMediaService.revoke(relay.leaseId,'screen_unavailable').catch(()=>{});}});
 		// Only look up an external subtitle when the worker's own probe found no
 		// embedded English track. Explicit external selection always wins.
 		const embeddedEnglish=(relay.subtitles||[]).some(track=>/^en(g)?$/i.test(track.language||'')||/english/i.test(track.label||''));
@@ -2640,8 +2899,9 @@ async function prepareVod(req,res,sessionId) {
 				catch{/* Keep the embedded/no-subtitle session rather than fail video. */}
 			}
 		}
-		const session={id:sessionId,admin:isAdmin(req),itemId:item.Id,owner:req.jserverOwner,updated:Date.now(),position,kind:'hls',playMethod:relay.method||'Relay',relayLeaseId:relay.leaseId,relayWorkerId:relay.workerId,vod:true,mediaRoute:'relay',routeSource:'lease',resource:'',
-			relaySessionUrl:relay.url,relayMode:recorded?'recording':'vod',relayParams:recorded?{recordingId:item.RecordingId,compatibility:Boolean(req.body.compatibility)}:{type:source.type,uuid:source.uuid,account:source.account,streamId:source.streamId,provider:source.provider,compatibility:Boolean(req.body.compatibility)},relayQuality:quality,relayCapabilities:capabilities};
+		vodSourceFailures.remember(failoverKey.owner,failoverKey.itemId,source);
+		const session={id:sessionId,admin:isAdmin(req),itemId:item.Id,owner:req.jserverOwner,updated:Date.now(),...vodSessionPosition(position),kind:'hls',playMethod:relay.method||'Relay',relayLeaseId:relay.leaseId,relayWorkerId:relay.workerId,vod:true,mediaRoute:'relay',routeSource:'lease',resource:'',
+			relaySessionUrl:relay.url,relayMode:recorded?'recording':'vod',relayParams:recorded?{recordingId:item.RecordingId,compatibility:Boolean(req.body.compatibility)}:{type:relaySource.type,uuid:relaySource.uuid,account:relaySource.account,streamId:relaySource.streamId,provider:relaySource.provider,compatibility:Boolean(req.body.compatibility)},relayQuality:quality,relayCapabilities:capabilities};
 		const conversionReason=relayConversionReason(relay.method||'Relay',{recording:recorded});
 		if(req.jserverShare){session.shareToken=req.jserverShareToken;session.shareExpires=req.jserverShare.expires;}
 		session.viewer=req.jserverViewer;sessions.set(session.id,session);activity.begin(session.id,req.jserverViewer,item,{purpose:'watch'});
@@ -2651,11 +2911,19 @@ async function prepareVod(req,res,sessionId) {
 			videoCodec:relay.videoCodec||'',audioCodec:relay.audioCodec||'aac',
 			provider:source.provider,mediaRoute:'relay',routeSource:'lease',workerId:relay.workerId,position,quality,conversionReason});
 	}
-	const direct=await vodPlayer.start(source,{textSubtitles:req.body.textSubtitles===true,quality,audioIndex:req.body.audioIndex,subtitleIndex:req.body.subtitleIndex,preferEnglishSubtitles:req.body.preferEnglishSubtitles,
+	const directOptions=candidate=>({textSubtitles:req.body.textSubtitles===true,quality,audioIndex:req.body.audioIndex,subtitleIndex:req.body.subtitleIndex,preferEnglishSubtitles:req.body.preferEnglishSubtitles,
 		capabilities,compatibility:Boolean(req.body.compatibility),
-		...(lookupAvailable?{lookupSubtitles:duration=>lookupEnglish(item,{fingerprint:source.uuid,duration})}:{})});
+		...(lookupAvailable?{lookupSubtitles:duration=>lookupEnglish(item,{fingerprint:candidate.uuid,duration})}:{})});
+	const started=await startVodSources(sources,candidate=>vodPlayer.start(candidate,directOptions(candidate)));
+	const direct=started.direct;
+	source=started.source;
 	if(!auth.validOwner(req.jserverOwner)||res.destroyed){await direct.stop();return res.sendStatus(401);}
-	const session={id:sessionId,admin:isAdmin(req),itemId:item.Id,owner:req.jserverOwner,updated:Date.now(),position:0,kind:'hls',playMethod:direct.method||'Transcode',direct,vod:true,quality,resource:Buffer.from('index.m3u8').toString('base64url')};
+	const session={id:sessionId,admin:isAdmin(req),itemId:item.Id,owner:req.jserverOwner,updated:Date.now(),...vodSessionPosition(position),kind:'hls',playMethod:direct.method||'Transcode',direct,vod:true,quality,resource:Buffer.from('index.m3u8').toString('base64url')};
+	if(!recorded){
+		session.vodSourceKey=vodSourceKey(source);
+		session.vodSourceKeys=sources.map(vodSourceKey);
+		vodSourceFailures.remember(failoverKey.owner,failoverKey.itemId,source);
+	}
 	session.captionSources=direct.captionSources;
 	for(const track of direct.subtitles)if(session.captionSources?.has(track.index))track.url=directStreamLink(session,Buffer.from(`subtitle-${track.index}.vtt`).toString('base64url'));
 	session.viewer=req.jserverViewer;sessions.set(session.id,session);activity.begin(session.id,req.jserverViewer,item,{purpose:'watch'});
@@ -2757,14 +3025,18 @@ async function proxyStreamContent(req, res, session, ticket = '') {
 	const controller = new AbortController();
 	if (!session.controllers) session.controllers = new Set();
 	session.controllers.add(controller);
-	const timeout = setTimeout(() => controller.abort(), 60000);
+	// Headers get the open deadline; the body gets a per-chunk idle deadline. A
+	// body that stops producing is aborted and the response destroyed, so the
+	// controller is always released and the idle sweep can act.
+	const guard = createMediaDeadline({ controller, res, openMs: MEDIA_OPEN_DEADLINE_MS, idleMs: MEDIA_IDLE_DEADLINE_MS });
 	const abort = () => controller.abort();
 	res.on('close', abort);
+	guard.open();
 	try {
 		const requestHeaders = headers(session.device);
 		if (req.headers.range) requestHeaders.Range = req.headers.range;
 		const response = await fetch(url, { headers: requestHeaders, signal: controller.signal, redirect: 'error', method: req.method === 'HEAD' ? 'HEAD' : 'GET' });
-		clearTimeout(timeout);
+		guard.clearOpen();
 		res.status(response.status);
 		const type = response.headers.get('content-type') || 'application/octet-stream';
 		if (!response.ok && response.status !== 206) { await response.body?.cancel(); return res.send('Jellyfin could not provide this stream.'); }
@@ -2776,14 +3048,23 @@ async function proxyStreamContent(req, res, session, ticket = '') {
 		if (url.pathname.endsWith('.m3u8') || type.includes('mpegurl')) {
 			res.type('application/vnd.apple.mpegurl');
 			if (req.method === 'HEAD') return res.end();
-			return res.send(rewritePlaylist(await response.text(), url, session, ticket));
+			// Bounded, never buffered whole: a hostile or broken upstream cannot
+			// make the server hold an unbounded playlist in memory.
+			guard.touch();
+			const playlist = await readBoundedStream(response.body, MEDIA_PLAYLIST_MAX_BYTES, () => guard.touch());
+			return res.send(rewritePlaylist(playlist.toString('utf8'), url, session, ticket));
 		}
 		for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges']) if (response.headers.has(name)) res.setHeader(name, response.headers.get(name));
 		if (req.method === 'HEAD' || !response.body) return res.end();
-		await sendMedia(response.body, req, res, controller.signal);
+		guard.touch();
+		await sendMedia(response.body, req, res, controller.signal, undefined, guard);
 	} catch (error) {
-		if (!controller.signal.aborted && !res.headersSent) res.status(502).send('The stream was interrupted. Please try again.');
-	} finally { clearTimeout(timeout); res.off('close', abort); session.controllers.delete(controller); }
+		if (guard.timedOut) {
+			// Always end the response: a client must not wait on a stalled body.
+			if (!res.headersSent) res.status(504).send('The stream timed out. Please try again.');
+			else if (!res.writableEnded) res.destroy();
+		} else if (!controller.signal.aborted && !res.headersSent) res.status(502).send('The stream was interrupted. Please try again.');
+	} finally { guard.close(); res.off('close', abort); session.controllers.delete(controller); }
 }
 
 export function directStreamLink(session,resource,ticket='') {
@@ -2793,6 +3074,26 @@ export function directStreamLink(session,resource,ticket='') {
 // Client-visible media errors are JSON, bounded and free of provider URLs,
 // credentials and local internals. The player already produces user-safe text;
 // this is a final guard for any other terminal error on the media route.
+//
+// Position units: /api/play receives milliseconds (both clients) and every
+// authenticated heartbeat sends seconds. `positionMs` is the only millisecond
+// field; `position` holds seconds everywhere it is read for activity, history,
+// failover and the ended record. Both are written together at every boundary so
+// a title stopped before its first heartbeat cannot inherit the request units.
+export function vodSessionPosition(positionMs) {
+	const ms = Number(positionMs);
+	const safe = Number.isFinite(ms) && ms > 0 ? ms : 0;
+	return { position: safe / 1000, positionMs: safe };
+}
+export function sessionPositionSeconds(session) {
+	const seconds = Number(session?.position);
+	if (Number.isFinite(seconds) && seconds >= 0) return seconds;
+	const ms = Number(session?.positionMs);
+	return Number.isFinite(ms) && ms > 0 ? ms / 1000 : 0;
+}
+function vodFailoverPosition(session) {
+	return Math.round(sessionPositionSeconds(session));
+}
 function boundedMediaError(error) {
 	const text=String(error?.message||'The stream was interrupted. Please try again.')
 		.replace(/\bhttps?:\/\/\S+/gi,'[url]')
@@ -2812,6 +3113,20 @@ async function proxyDirectStream(req,res,session,ticket) {
 			return res.status(409).type('text/plain').send('Compatibility playback is required.');
 		}
 		if(error.code==='ENOENT')throw Object.assign(Error('This TV segment has expired.'),{status:410});
+		// A provider/encoder failure after playback started is a source fault, not
+		// a client fault. Release this screen and let the app retry the same title
+		// farther down the ordered candidate list. Compatibility, auth/owner,
+		// cancellation and client capability failures are never marked.
+		if(session.vod===true&&session.vodSourceKey&&shouldFailoverVod(error)){
+			const position=vodFailoverPosition(session);
+			const keys=Array.isArray(session.vodSourceKeys)?session.vodSourceKeys:[];
+			const attempt=vodSourceFailures.markKey(session.owner,session.itemId,session.vodSourceKey);
+			const remaining=keys.filter(key=>!vodSourceFailures.hasKey(session.owner,session.itemId,key)).length;
+			await stop(session).catch(()=>{});
+			res.set('Cache-Control','no-store');
+			if(!remaining)return res.status(409).json({error:'No other source is available for this title.',code:'VOD_SOURCES_EXHAUSTED',retry:false,position});
+			return res.status(409).json({error:'Trying another source.',code:'VOD_SOURCE_SWITCH',retry:true,position,attempt,remaining});
+		}
 		if(error.status&&error.code){
 			res.set('Cache-Control','no-store');
 			return res.status(error.status).json({error:boundedMediaError(error),code:String(error.code).slice(0,80)});
@@ -2839,7 +3154,7 @@ async function proxyDirectStream(req,res,session,ticket) {
 	finally{res.off('close',abort);session.controllers.delete(controller);}
 }
 
-async function sendMedia(body, req, res, signal, onBytes) {
+async function sendMedia(body, req, res, signal, onBytes, guard) {
 	const source = Readable.fromWeb(body);
 	const session = sessions.get(req.params.session);
 	async function* progress(stream) {
@@ -2852,6 +3167,9 @@ async function sendMedia(body, req, res, signal, onBytes) {
 	// Inspect the actual entry point for each request. A home IP through Oracle still
 	// uses internet upload; LAN cast receivers and opted-in local streams do not.
 	async function* checked(){for await(const chunk of source){
+		// Re-arm the body-idle deadline on every chunk: a stalled upstream aborts
+		// instead of holding the transfer and its session controller forever.
+		guard?.touch();
 		remoteControls.guard(session?.viewer||req.jserverViewer,session);
 		accountLimits.guard(session?.viewer||req.jserverViewer,Boolean(session?.download||onBytes));
 		if(session&&!session.download){sessionLimits.media(session.id,session.viewer,{admin:session.admin||isAdmin(req)});accountLimits.media(session.id,session.viewer);}
@@ -2873,7 +3191,7 @@ async function report(session, action, values = {}) {
 	return jelly(`/Sessions/Playing${action === 'start' ? '' : '/' + (action === 'stop' ? 'Stopped' : 'Progress')}`, {
 		method: 'POST', device: session.device,
 		body: { ItemId: session.itemId, MediaSourceId: session.mediaSourceId, PlaySessionId: session.playSessionId,
-			PositionTicks: Math.round(session.position * 1e7), PlayMethod: session.playMethod, CanSeek: true, IsPaused: Boolean(values.paused), IsMuted: Boolean(values.muted), VolumeLevel: 100 }
+			PositionTicks: Math.round(sessionPositionSeconds(session) * 1e7), PlayMethod: session.playMethod, CanSeek: true, IsPaused: Boolean(values.paused), IsMuted: Boolean(values.muted), VolumeLevel: 100 }
 	});
 }
 
@@ -2887,24 +3205,39 @@ async function stop(session, { relayRevoke = false } = {}) {
 		return session.stopping;
 	}
 	pausedPlayback.clear(session);
-	// A relay revoke keeps the screen slot as a tombstone until the worker
-	// acknowledges the stop or the tombstone expires. Every other stop releases now.
-	if (!relayRevoke) sessionLimits.release(session.id);
+	// A relay session's screen slot belongs to the relay manager from prepare's
+	// onRelease wiring: the manager releases it when the worker acknowledges the
+	// stop/revoke, or when the grant/tombstone expires. Releasing it here could
+	// admit a replacement while the worker still holds a valid grant, so both a
+	// relay revoke and a relay stop leave the slot to the manager. Every other
+	// stop releases now. relayScreenHeld() is true while the manager still holds
+	// the lease (an unacknowledged stop/revoke tombstone awaiting expiry).
+	const relayScreenHeld = () => Boolean(session.relayLeaseId) && relayMediaService.leases.has(session.relayLeaseId);
+	if (!relayRevoke && !session.relayLeaseId) sessionLimits.release(session.id);
 	session.stopping = (async () => {
 	clearTimeout(session.warmTimer);
 	for (const controller of session.controllers || []) controller.abort();
-	activity.update(session.id, { state: 'ended', position: session.position });
+	activity.update(session.id, { state: 'ended', position: sessionPositionSeconds(session) });
 	if(session.relayLeaseId){
+		// The manager settles from the worker's observed acknowledgement; the
+		// acknowledged flag below is only this caller's claim and never upgrades it.
 		if(relayRevoke){session.relayRevoked=true;await relayMediaService.revoke(session.relayLeaseId,'owner_revoked');}
 		else await relayMediaService.stop(session.relayLeaseId,{acknowledged:true,reason:'client_stop'});
-		accountLimits.end(session.id);sessions.delete(session.id);return;
+		accountLimits.end(session.id);
+		// An acknowledged stop/revoke already fired onRelease: the screen is
+		// released and this session entry removed. An unacknowledged one leaves a
+		// tombstone in the manager that keeps owning the screen; this entry must
+		// stay until then, or sessionLimits.tick() would sweep the held slot as an
+		// orphan. onRelease completes the removal at acknowledgement or expiry.
+		if(!relayScreenHeld())sessions.delete(session.id);
+		return;
 	}
 	await Promise.allSettled([
 		report(session, 'stop'),
 		jelly(`/Videos/ActiveEncodings?DeviceId=${session.device}&PlaySessionId=${session.playSessionId}`, { method: 'DELETE', device: session.device }),
 		...(session.liveStreamId ? [jelly('/LiveStreams/Close?' + new URLSearchParams({ liveStreamId: session.liveStreamId }), { method: 'POST', device: session.device })] : [])
 	]);
-	})().then(() => { accountLimits.end(session.id);sessionLimits.release(session.id);sessions.delete(session.id); if (session.downloadSlot) downloadLimit.release(session.downloadSlot.key, session.downloadSlot.id); }).catch(error => { sessionLimits.release(session.id); session.stopping = null; throw error; });
+	})().then(() => { accountLimits.end(session.id); if (!session.relayLeaseId) sessionLimits.release(session.id); if (!relayScreenHeld()) sessions.delete(session.id); if (session.downloadSlot) downloadLimit.release(session.downloadSlot.key, session.downloadSlot.id); }).catch(error => { if (!relayScreenHeld()) sessionLimits.release(session.id); session.stopping = null; throw error; });
 	return session.stopping;
 }
 
@@ -2916,7 +3249,7 @@ function terminalStop(session, code, message) {
 	if (!session || pausedStops.has(session.id) || session.stopping) return;
 	pausedStops.set(session.id, {
 		owner: session.owner,
-		position: Number(session.position) || 0,
+		position: sessionPositionSeconds(session),
 		at: Date.now(),
 		code,
 		message
@@ -2936,7 +3269,9 @@ async function updateSession(req, res) {
 	if (session.stopping) { await session.stopping; return res.sendStatus(204); }
 	if(req.body.action!=='stop'){remoteControls.guard(session.viewer,session);accountLimits.guard(session.viewer,Boolean(session.download));}
 	session.updated = Date.now();
-	if (Number.isFinite(req.body.position)) session.position = Math.max(0, req.body.position);
+	// Authenticated heartbeats send seconds: `position` stays seconds and only
+	// `positionMs` carries the equivalent milliseconds.
+	if (Number.isFinite(req.body.position)) { session.position = Math.max(0, req.body.position); session.positionMs = session.position * 1000; }
 	session.direct?.touch?.(Boolean(req.body.paused));
 	// Stop always wins. It must not touch the screen reservation (which may have
 	// expired or moved while the session was open). stop() aborts controllers and
@@ -2959,10 +3294,23 @@ async function updateSession(req, res) {
 	const fallback = ['disabled', 'away', 'unreachable', 'playback-failed', 'lan_ok', 'lan_timeout', 'lan_refused', 'lan_instance_mismatch', 'lan_origin_rejected', 'remote_only'].includes(req.body.localFallback) ? req.body.localFallback : undefined;
 	if (session.viewer && req.jserverViewer?.client) session.viewer.client = req.jserverViewer.client;
 	if (session.viewer && req.jserverViewer?.appMarkers) session.viewer.appMarkers = req.jserverViewer.appMarkers;
-	activity.update(session.id, { position: session.position, heartbeat: true, ...(req.jserverViewer?.client ? { client: req.jserverViewer.client } : {}), ...(req.jserverViewer?.appMarkers ? { appMarkers: req.jserverViewer.appMarkers } : {}), rate: req.body.rate, state: req.body.buffering ? 'buffering' : req.body.paused ? 'paused' : 'playing', ...(fallback ? { localFallback: fallback } : {}) });
+	activity.update(session.id, { position: sessionPositionSeconds(session), heartbeat: true, ...(req.jserverViewer?.client ? { client: req.jserverViewer.client } : {}), ...(req.jserverViewer?.appMarkers ? { appMarkers: req.jserverViewer.appMarkers } : {}), rate: req.body.rate, state: req.body.buffering ? 'buffering' : req.body.paused ? 'paused' : 'playing', ...(fallback ? { localFallback: fallback } : {}) });
 	if (['start', 'progress'].includes(req.body.action)) await report(session, req.body.action, req.body);
+	// A relay reconnect is a normal heartbeat, not an error. The worker reports
+	// it through the lease so the player can show its overlay without ending the
+	// session. 204 remains the normal response for every other session.
+	if (session.relayLeaseId) {
+		const lease = relayMediaService.status().leases?.find(item => item.leaseId === session.relayLeaseId);
+		if (lease?.resourceState === 'reconnecting') return res.status(200).json({ state: 'reconnecting', message: 'Reconnecting...' });
+	}
+	if (['start', 'progress'].includes(req.body.action) && liveSwitchMonitor.take(session)) {
+		res.set('Cache-Control', 'no-store');
+		return res.status(200).json({ state: 'switching', message: 'Trying another source...' });
+	}
 	res.sendStatus(204);
 }
+
+if (features.live) setInterval(() => void liveSwitchMonitor.poll(), LIVE_SWITCH_POLL_MS).unref();
 
 setInterval(()=>{
 	accountLimits.tick();relayMediaService.tick();
@@ -3123,4 +3471,4 @@ if (process.env.NODE_ENV !== 'test') {
 	app.listen(Number(process.env.PORT || 8082), '0.0.0.0', () => console.log(`jServer local entry on port ${process.env.PORT || 8082}`));
 	app.listen(Number(process.env.REMOTE_PORT || 8083), '0.0.0.0', () => console.log(`jServer password-protected entry on port ${process.env.REMOTE_PORT || 8083}`));
 }
-export { app };
+export { app, vodSourceCandidates };

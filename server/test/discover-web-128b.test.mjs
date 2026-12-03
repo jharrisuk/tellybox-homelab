@@ -12,7 +12,7 @@
  *  - A slow first shelf does not block later shelves from starting/finishing.
  *  - A generation change (mode switch) stops further shelf jobs and aborts
  *    in-flight requests.
- *  - Per-shelf error/retry UI is kept, and retries stay on the same shelf.
+ *  - A failed shelf renders nothing and leaves one page-level retry.
  *  - Trending chart rows use the same bounded limiter and keep row order.
  *  - The personalised for-you POST, handoff and detail behaviour is unchanged.
  */
@@ -128,10 +128,11 @@ test('api forwards an AbortSignal without changing existing two-argument calls',
 	const sandbox = apiSandbox();
 	const controller = new AbortController();
 	assert.deepEqual(await sandbox.api('/api/discover/provider/8', undefined, { signal: controller.signal }), { ok: true });
-	assert.equal(sandbox.calls[0].init.signal, controller.signal);
+	assert.ok(sandbox.calls[0].init.signal, 'the caller signal is combined with the request deadline');
 
 	await sandbox.api('/api/discover/options');
-	assert.deepEqual(sandbox.calls[1].init, {}, 'a plain GET still sends an empty init');
+	assert.equal(sandbox.calls[1].init.method, undefined, 'a plain GET is still a GET');
+	assert.ok(sandbox.calls[1].init.signal, 'a plain GET carries the bounded timeout');
 
 	await sandbox.api('/api/discover/for-you', { genres: [] });
 	assert.equal(sandbox.calls[2].init.method, 'POST');
@@ -142,6 +143,17 @@ test('api forwards an AbortSignal without changing existing two-argument calls',
 		() => sandbox.api('/api/discover/provider/8', undefined, { signal: controller.signal }),
 		error => error.name === 'AbortError'
 	);
+});
+
+test('a transport failure becomes one friendly sentence, never the raw fetch error', async () => {
+	const factory = new Function('fetch', 'location', apiSource + '\nreturn api;');
+	const api = factory(async () => { throw new TypeError('Failed to fetch'); }, { assign() {} });
+	await assert.rejects(() => api('/api/discover/options'), error => {
+		assert.equal(error.code, 'TRANSPORT');
+		assert.equal(error.message, 'Couldn’t reach your Tellybox. Check your connection and try again.');
+		assert.doesNotMatch(error.message, /TypeError|Failed to fetch/);
+		return true;
+	});
 });
 
 test('provider shelves create every holder in order before the pool starts', () => {
@@ -165,11 +177,10 @@ test('provider shelves never fall back to a serial for-await loop', () => {
 	assert.match(providerShelfSource, /await api\('\/api\/discover\/provider\/'\+provider\.id,undefined,\{signal:shelfSignal\(\)\}\)/);
 });
 
-test('a shelf failure keeps its own retry and does not reset the other shelves', () => {
-	assert.match(providerShelfSource, /holder\.replaceChildren\(node\('p',provider\.name\+': '\+error\.message,'status'\)\)/);
-	assert.match(providerShelfSource, /const retry=node\('button','Try again','button quiet'\)/);
-	assert.match(providerShelfSource, /retry\.onclick=\(\)=>\{void loadProviderShelf\(provider,holder,state\.generation,note\);\}/);
-	assert.doesNotMatch(providerShelfSource, /switchMode\('services'\)/, 'retry loads only the failed shelf');
+test('a failed shelf renders nothing and leaves one page-level retry', () => {
+	assert.match(providerShelfSource, /holder\.replaceChildren\(\);/);
+	assert.match(providerShelfSource, /retryable\(error\.message, \(\) => switchMode\(state\.mode\)\)/);
+	assert.doesNotMatch(providerShelfSource, /'Try again'/, 'the shelf adds no control of its own');
 	const generationChecks = providerShelfSource.match(/generation!==state\.generation/g) || [];
 	assert.ok(generationChecks.length >= 2, 'both before and after the request the shelf checks its generation');
 	assert.match(providerShelfSource, /error\.name==='AbortError'/);
@@ -205,7 +216,8 @@ test('trending rows use the same bounded limiter and keep chart order', () => {
 	assert.match(loadTrendingSource, /await shelfPool\(generation,jobs\)/);
 	assert.doesNotMatch(loadTrendingSource, /void row\(key,holder\)/, 'rows no longer launch outside the limiter');
 	assert.match(loadTrendingSource, /api\('\/api\/discover\/trending\/'\+key,undefined,\{signal:shelfSignal\(\)\}\)/);
-	assert.match(loadTrendingSource, /retry\.onclick=\(\)=>\{void row\(key,holder,generation\);\}/);
+	assert.match(loadTrendingSource, /retryable\(error\.message,\(\)=>loadTrending\(groupId,onlyGroup\)\)/);
+	assert.doesNotMatch(loadTrendingSource, /Retry chart/, 'a failed chart no longer adds its own button');
 	assert.match(loadTrendingSource, /error\.name==='AbortError'/);
 });
 

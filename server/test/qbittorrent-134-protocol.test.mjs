@@ -54,7 +54,9 @@ async function startMock(t) {
 		categories: { Movies: { name: 'Movies', savePath: '/srv/private-media' } },
 		webapiVersion: '2.11.2', applicationVersion: 'v5.0.3',
 		loginBody: 'Ok.', loginStatus: 200, infoStatus: 200, deleteStatus: 200,
-		expireNextInfo: false, deleteBlocked: false, deleteRelease: null
+		expireNextInfo: false, deleteBlocked: false, deleteRelease: null,
+		toggleStatus: 200, toggleBlocked: false, toggleRelease: null, toggleNoop: false,
+		recheckStatus: 200, recheckBlocked: false, recheckRelease: null, recheckNoop: false
 	};
 	const server = http.createServer(async (req, res) => {
 		const chunks = [];
@@ -106,12 +108,38 @@ async function startMock(t) {
 			state.torrents = state.torrents.filter(row => !hashes.includes(row.hash));
 			return send(200, '');
 		}
+		if (['/api/v2/torrents/stop', '/api/v2/torrents/start', '/api/v2/torrents/pause', '/api/v2/torrents/resume'].includes(url.pathname)) {
+			if (state.toggleBlocked) await new Promise(resolve => { state.toggleRelease = resolve; });
+			if (state.toggleStatus !== 200) return send(state.toggleStatus, '');
+			if (!state.toggleNoop) {
+				const form = new URLSearchParams(body);
+				const hashes = String(form.get('hashes') || '').split('|');
+				const paused = url.pathname.endsWith('/stop') || url.pathname.endsWith('/pause');
+				state.torrents = state.torrents.map(row => hashes.includes(row.hash)
+					? { ...row, state: paused ? (row.progress >= 1 ? 'stoppedUP' : 'stoppedDL') : (row.progress >= 1 ? 'uploading' : 'downloading') }
+					: row);
+			}
+			return send(200, '');
+		}
+		if (url.pathname === '/api/v2/torrents/recheck') {
+			if (state.recheckBlocked) await new Promise(resolve => { state.recheckRelease = resolve; });
+			if (state.recheckStatus !== 200) return send(state.recheckStatus, '');
+			if (!state.recheckNoop) {
+				const form = new URLSearchParams(body);
+				const hashes = String(form.get('hashes') || '').split('|');
+				state.torrents = state.torrents.map(row => hashes.includes(row.hash)
+					? { ...row, state: 'checkingUP' } : row);
+			}
+			return send(200, '');
+		}
 		return send(404, '');
 	});
 	server.listen(0, '127.0.0.1');
 	await once(server, 'listening');
 	t.after(() => {
 		try { state.deleteRelease?.(); } catch {}
+		try { state.toggleRelease?.(); } catch {}
+		try { state.recheckRelease?.(); } catch {}
 		try { server.closeAllConnections?.(); } catch {}
 		server.close();
 	});
@@ -141,6 +169,14 @@ async function expectCode(promise, code) {
 
 function deleteCalls(state) {
 	return state.calls.filter(call => call.path === '/api/v2/torrents/delete');
+}
+
+function toggleCalls(state) {
+	return state.calls.filter(call => ['/api/v2/torrents/stop', '/api/v2/torrents/start', '/api/v2/torrents/pause', '/api/v2/torrents/resume'].includes(call.path));
+}
+
+function recheckCalls(state) {
+	return state.calls.filter(call => call.path === '/api/v2/torrents/recheck');
 }
 
 test('disabled and unconfigured integrations make no network request', async t => {
@@ -445,6 +481,7 @@ test('an auth failure or timeout after review never repeats the destructive requ
 	const qb = createQbittorrent({ file: path.join(dir, 'qbittorrent.json') });
 	saveConfig(dir, { url: mock.base });
 	let data = await qb.list();
+	assert.equal(data.state, 'ok');
 	let review = await qb.confirmation({ id: data.rows[0].id, action: 'remove', sessionToken: SESSION_A });
 	mock.state.deleteStatus = 401;
 	await expectCode(qb.commit({ token: review.token, sessionToken: SESSION_A }), 'auth-failed');
@@ -458,6 +495,7 @@ test('an auth failure or timeout after review never repeats the destructive requ
 	const timeoutQb = createQbittorrent({ file: path.join(timeoutDir, 'qbittorrent.json'), timeoutMs: 150 });
 	saveConfig(timeoutDir, { url: timeoutMock.base });
 	data = await timeoutQb.list();
+	assert.equal(data.state, 'ok');
 	review = await timeoutQb.confirmation({ id: data.rows[0].id, action: 'remove', sessionToken: SESSION_A });
 	const result = await timeoutQb.commit({ token: review.token, sessionToken: SESSION_A });
 	assert.equal(result.ok, false);
@@ -467,6 +505,187 @@ test('an auth failure or timeout after review never repeats the destructive requ
 	timeoutMock.state.deleteRelease?.();
 	await new Promise(resolve => setTimeout(resolve, 250));
 	assert.equal(deleteCalls(timeoutMock.state).length, 1, 'a timeout is never retried automatically');
+});
+
+test('pause and resume use stop/start on a modern WebUI and verify the resulting state', async t => {
+	const mock = await startMock(t);
+	const dir = directory(t);
+	const qb = createQbittorrent({ file: path.join(dir, 'qbittorrent.json') });
+	saveConfig(dir, { url: mock.base });
+	let data = await qb.list();
+	assert.equal(data.state, 'ok');
+	const review = await qb.confirmation({ id: data.rows[0].id, action: 'pause', sessionToken: SESSION_A });
+	assert.match(review.token, /^[a-f0-9]{64}$/);
+	assert.equal(JSON.stringify(review).includes(HASH_A), false, 'the exact hash never reaches the browser');
+	const paused = await qb.commit({ token: review.token, sessionToken: SESSION_A });
+	assert.equal(paused.ok, true);
+	assert.equal(paused.action, 'pause');
+	assert.equal(paused.outcome, 'paused');
+	assert.equal(paused.paused, true);
+	assert.equal(paused.needsRecheck, false);
+	let toggles = toggleCalls(mock.state);
+	assert.equal(toggles.length, 1);
+	assert.equal(toggles[0].path, '/api/v2/torrents/stop');
+	assert.equal(toggles[0].method, 'POST');
+	const form = new URLSearchParams(toggles[0].body);
+	assert.equal(form.get('hashes'), HASH_A);
+	assert.equal(form.get('hashes').includes('|'), false);
+	assert.equal(form.has('deleteFiles'), false);
+	assert.equal(toggles[0].headers['content-type'], 'application/x-www-form-urlencoded');
+	assert.equal(toggles[0].headers.referer, mock.base + '/');
+	assert.equal(deleteCalls(mock.state).length, 0, 'a pause never deletes');
+	await expectCode(qb.commit({ token: review.token, sessionToken: SESSION_A }), 'replay');
+	assert.equal(toggleCalls(mock.state).length, 1, 'a replay never sends a second toggle');
+
+	// Resume needs a fresh preview of the now-paused row; a different filter
+	// bypasses the short list cache.
+	data = await qb.list({ filter: 'paused' });
+	assert.equal(data.state, 'ok');
+	const resumeReview = await qb.confirmation({ id: data.rows[0].id, action: 'resume', sessionToken: SESSION_A });
+	const resumed = await qb.commit({ token: resumeReview.token, sessionToken: SESSION_A });
+	assert.equal(resumed.ok, true);
+	assert.equal(resumed.action, 'resume');
+	assert.equal(resumed.outcome, 'resumed');
+	assert.equal(resumed.paused, false);
+	assert.equal(resumed.needsRecheck, false);
+	toggles = toggleCalls(mock.state);
+	assert.equal(toggles.length, 2);
+	assert.equal(toggles[1].path, '/api/v2/torrents/start');
+	assert.equal(new URLSearchParams(toggles[1].body).get('hashes'), HASH_A);
+	assert.equal(deleteCalls(mock.state).length, 0);
+});
+
+test('pause and resume fall back to the legacy routes on an older WebUI', async t => {
+	const mock = await startMock(t);
+	mock.state.webapiVersion = '2.8.0';
+	const dir = directory(t);
+	const qb = createQbittorrent({ file: path.join(dir, 'qbittorrent.json') });
+	saveConfig(dir, { url: mock.base });
+	let data = await qb.list();
+	assert.equal(data.state, 'ok');
+	const review = await qb.confirmation({ id: data.rows[0].id, action: 'pause', sessionToken: SESSION_A });
+	const paused = await qb.commit({ token: review.token, sessionToken: SESSION_A });
+	assert.equal(paused.ok, true);
+	assert.equal(paused.paused, true);
+	let toggles = toggleCalls(mock.state);
+	assert.equal(toggles.length, 1);
+	assert.equal(toggles[0].path, '/api/v2/torrents/pause');
+	assert.equal(new URLSearchParams(toggles[0].body).get('hashes'), HASH_A);
+
+	data = await qb.list({ filter: 'paused' });
+	assert.equal(data.state, 'ok');
+	const resumeReview = await qb.confirmation({ id: data.rows[0].id, action: 'resume', sessionToken: SESSION_A });
+	const resumed = await qb.commit({ token: resumeReview.token, sessionToken: SESSION_A });
+	assert.equal(resumed.ok, true);
+	assert.equal(resumed.paused, false);
+	toggles = toggleCalls(mock.state);
+	assert.equal(toggles.length, 2);
+	assert.equal(toggles[1].path, '/api/v2/torrents/resume');
+	assert.equal(new URLSearchParams(toggles[1].body).get('hashes'), HASH_A);
+});
+
+test('a pause whose resulting state cannot be verified is marked for recheck', async t => {
+	const mock = await startMock(t);
+	mock.state.toggleNoop = true;
+	const dir = directory(t);
+	const qb = createQbittorrent({ file: path.join(dir, 'qbittorrent.json') });
+	saveConfig(dir, { url: mock.base });
+	const data = await qb.list();
+	assert.equal(data.state, 'ok');
+	const review = await qb.confirmation({ id: data.rows[0].id, action: 'pause', sessionToken: SESSION_A });
+	const result = await qb.commit({ token: review.token, sessionToken: SESSION_A });
+	assert.equal(result.ok, true);
+	assert.equal(result.outcome, 'submitted');
+	assert.equal(result.paused, false);
+	assert.equal(result.needsRecheck, true);
+	assert.equal(toggleCalls(mock.state).length, 1);
+});
+
+test('a pause timeout is unknown and is never retried', async t => {
+	const mock = await startMock(t);
+	mock.state.toggleBlocked = true;
+	const dir = directory(t);
+	const qb = createQbittorrent({ file: path.join(dir, 'qbittorrent.json'), timeoutMs: 150 });
+	saveConfig(dir, { url: mock.base });
+	const data = await qb.list();
+	assert.equal(data.state, 'ok');
+	const review = await qb.confirmation({ id: data.rows[0].id, action: 'pause', sessionToken: SESSION_A });
+	const result = await qb.commit({ token: review.token, sessionToken: SESSION_A });
+	assert.equal(result.ok, false);
+	assert.equal(result.outcome, 'unknown');
+	assert.equal(result.needsRecheck, true);
+	assert.match(result.message, /pause request may have reached qBittorrent/i);
+	assert.equal(toggleCalls(mock.state).length, 1);
+	mock.state.toggleRelease?.();
+	await new Promise(resolve => setTimeout(resolve, 250));
+	assert.equal(toggleCalls(mock.state).length, 1, 'a timeout is never retried automatically');
+	assert.equal(deleteCalls(mock.state).length, 0);
+});
+
+test('recheck transmits one exact hash and verifies the checking state', async t => {
+	const mock = await startMock(t);
+	mock.state.torrents = [torrent(HASH_A, { state: 'uploading', progress: 1, completed: 1000 })];
+	const dir = directory(t);
+	const qb = createQbittorrent({ file: path.join(dir, 'qbittorrent.json') });
+	saveConfig(dir, { url: mock.base });
+	const data = await qb.list();
+	assert.equal(data.state, 'ok');
+	const review = await qb.confirmation({ id: data.rows[0].id, action: 'recheck', sessionToken: SESSION_A });
+	assert.match(review.token, /^[a-f0-9]{64}$/);
+	assert.equal(JSON.stringify(review).includes(HASH_A), false, 'the exact hash never reaches the browser');
+	const result = await qb.commit({ token: review.token, sessionToken: SESSION_A });
+	assert.equal(result.ok, true);
+	assert.equal(result.action, 'recheck');
+	assert.equal(result.outcome, 'rechecking');
+	assert.equal(result.checking, true);
+	assert.equal(result.needsRecheck, false);
+	const rechecks = recheckCalls(mock.state);
+	assert.equal(rechecks.length, 1);
+	assert.equal(rechecks[0].method, 'POST');
+	const form = new URLSearchParams(rechecks[0].body);
+	assert.equal(form.get('hashes'), HASH_A);
+	assert.equal(form.get('hashes').includes('|'), false);
+	assert.equal(form.get('hashes').includes('all'), false);
+	assert.equal(form.has('deleteFiles'), false);
+	assert.equal(rechecks[0].headers['content-type'], 'application/x-www-form-urlencoded');
+	assert.equal(rechecks[0].headers.referer, mock.base + '/');
+	assert.equal(deleteCalls(mock.state).length, 0, 'a recheck never deletes');
+	assert.equal(toggleCalls(mock.state).length, 0, 'a recheck never pauses');
+	await expectCode(qb.commit({ token: review.token, sessionToken: SESSION_A }), 'replay');
+	assert.equal(recheckCalls(mock.state).length, 1, 'a replay never sends a second recheck');
+});
+
+test('recheck refuses a torrent that is not in a recheckable state', async t => {
+	const mock = await startMock(t); // the default torrent is actively downloading
+	const dir = directory(t);
+	const qb = createQbittorrent({ file: path.join(dir, 'qbittorrent.json') });
+	saveConfig(dir, { url: mock.base });
+	const data = await qb.list();
+	assert.equal(data.state, 'ok');
+	await expectCode(qb.confirmation({ id: data.rows[0].id, action: 'recheck', sessionToken: SESSION_A }), 'not-recheckable');
+	assert.equal(recheckCalls(mock.state).length, 0, 'a non-recheckable preview never rechecks');
+});
+
+test('a recheck timeout is unknown and is never retried', async t => {
+	const mock = await startMock(t);
+	mock.state.torrents = [torrent(HASH_A, { state: 'uploading', progress: 1, completed: 1000 })];
+	mock.state.recheckBlocked = true;
+	const dir = directory(t);
+	const qb = createQbittorrent({ file: path.join(dir, 'qbittorrent.json'), timeoutMs: 150 });
+	saveConfig(dir, { url: mock.base });
+	const data = await qb.list();
+	assert.equal(data.state, 'ok');
+	const review = await qb.confirmation({ id: data.rows[0].id, action: 'recheck', sessionToken: SESSION_A });
+	const result = await qb.commit({ token: review.token, sessionToken: SESSION_A });
+	assert.equal(result.ok, false);
+	assert.equal(result.outcome, 'unknown');
+	assert.equal(result.needsRecheck, true);
+	assert.match(result.message, /recheck request may have reached qBittorrent/i);
+	assert.equal(recheckCalls(mock.state).length, 1);
+	mock.state.recheckRelease?.();
+	await new Promise(resolve => setTimeout(resolve, 250));
+	assert.equal(recheckCalls(mock.state).length, 1, 'a timeout is never retried automatically');
+	assert.equal(deleteCalls(mock.state).length, 0);
 });
 
 test('configuration tests an enabled target, keeps saved secrets, and never tests a disabled integration', async t => {

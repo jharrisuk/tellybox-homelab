@@ -32,6 +32,7 @@ export function mediaView(item, type = item.mediaType) {
 			const requested = active.some(r => (r.seasons || []).some(rs => rs.seasonNumber === s.seasonNumber));
 			const seasonStatus = available?.status || (requested ? 3 : 1);
 			return { number: s.seasonNumber, name: s.name || `Season ${s.seasonNumber}`, episodes: s.episodeCount || 0,
+				year: String(s.airDate || '').slice(0, 4),
 				status: seasonStatus, statusLabel: labels[seasonStatus] || 'Not requested',
 				requestable: s.episodeCount > 0 && !requested && ![2, 3, 5].includes(seasonStatus) };
 		})
@@ -152,7 +153,12 @@ export function createSeerr({ config, fetcher = fetch, audit = () => {}, enrich 
 					created: r.createdAt, requestedSeasons: (r.seasons || []).map(s => s.seasonNumber).filter(Number.isInteger) };
 			})));
 		}
-		return { page, pages: Math.min(data.pageInfo?.pages || 1, 100), items: await enrich(items) };
+		const total = Number(data.pageInfo?.total);
+		return {
+			page, pages: Math.min(data.pageInfo?.pages || 1, 100),
+			total: Number.isFinite(total) && total >= 0 ? total : null,
+			items: await enrich(items)
+		};
 	}
 	async function request(body, viewer) {
 		if (!body || Object.keys(body).some(k => !['type', 'id', 'seasons'].includes(k))) throw fail('Invalid request fields.');

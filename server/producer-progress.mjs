@@ -68,6 +68,8 @@ export function createProducerProgress({ timeoutMs = 60000, now = Date.now, onSt
 			if (now() - progressAt > timeoutMs) return fire('stalled');
 			return '';
 		},
+		/** A successful live reopen restarts the stall clock; the reconnect gap is not a stall. */
+		resume() { if (!stopped) progressAt = now(); },
 		stop() { stopped = true; },
 		get sequence() { return sequence; },
 		get lastSegment() { return lastSegment; },

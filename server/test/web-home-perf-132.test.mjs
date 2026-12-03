@@ -75,9 +75,9 @@ test('a feed that genuinely started before favourites only rebuilds once', () =>
 	assert.match(loadHomeFeedSource, /if \(serverFavouritesRequired && !sharedFavourites && homeFavouritesRequest\) \{/);
 	assert.match(loadHomeFeedSource, /if \(favourites\) sharedFavourites = favourites\.own;/);
 	assert.equal((appJs.match(/void loadHomeFeed\(true\);/g) || []).length >= 2, true, 'explicit refreshes still exist');
-	const init = section('async function init() {', 'void init();');
-	assert.equal((init.match(/void loadHomeFeed\(true\);/g) || []).length, 1, 'init has only the conditional reconcile');
-	assert.match(init, /if \(feedStartedWithoutFavourites && favourites\) void loadHomeFeed\(true\);/);
+	const boot = section('async function bootAuthAndFeed() {', '// Everything that depends on the auth answer.');
+	assert.equal((boot.match(/void loadHomeFeed\(true\);/g) || []).length, 1, 'the bootstrap has only the conditional reconcile');
+	assert.match(boot, /if \(feedStartedWithoutFavourites && favourites\) void loadHomeFeed\(true\);/);
 });
 
 test('hls.js is not part of the Home page and is loaded once on first play', () => {

@@ -20,6 +20,7 @@ export const PUBLIC_CDN_ASSETS = Object.freeze([
 	'share-player.css',
 	'home-124.css',
 	'qbittorrent.css',
+	'agent.css',
 	'icon.svg',
 	'tellybox-logo.png',
 	'tellybox-wordmark.png',

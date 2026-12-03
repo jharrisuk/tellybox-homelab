@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 
 const read = name => readFileSync(new URL('../public/' + name, import.meta.url), 'utf8');
 const pages = ['index.html', 'discover.html', 'coming-soon.html', 'search.html', 'settings.html', 'activity.html', 'preferences.html'];
@@ -60,4 +61,54 @@ test('settings and activity pages keep the shared topbar without admin links', (
 		assert.doesNotMatch(html, /settings-tabs[^>]*>[^]*?href="\/people"/, name + ' does not invent an admin-only topbar path');
 	}
 	assert.match(read('activity.html'), /class="activity-page"/, 'Activity is not centred behind the topbar');
+});
+
+test('primary Activity starts hidden and is only revealed for authorised callers', async () => {
+	for (const name of pages) {
+		for (const link of read(name).matchAll(/<a class="nav-item(?: active)?"[^>]* href="\/activity"[^>]*>Activity<\/a>/g)) {
+			assert.match(link[0], /\bhidden>/, name + ' hides Activity before the access check');
+		}
+	}
+	for (const [access, visible] of [
+		[null, false],
+		[{ authenticated: true, home: false, local: false, admin: false }, false],
+		[{ local: true }, true],
+		[{ home: true }, true],
+		[{ authenticated: true, admin: true }, true],
+	]) {
+		const nav = {
+			children: [],
+			querySelectorAll() { return this.children; },
+			querySelector() { return null; },
+			append(link) { this.children.push(link); }
+		};
+		const toggle = { setAttribute() {} };
+		const header = { classList: { remove() {} }, addEventListener() {} };
+		const panel = { querySelector: selector => selector === 'nav' ? nav : null,
+			contains: () => false, addEventListener() {} };
+		const selectors = { '.topbar': header, '#menuToggle': toggle, '#siteNavigation': panel };
+		runInNewContext(navigation, {
+			location: { search: '', pathname: '/' },
+			URLSearchParams,
+			document: {
+				querySelector: selector => selectors[selector] || null,
+				createElement: () => ({
+					getAttribute(name) { return this[name]; },
+					setAttribute() {},
+					removeAttribute() {}
+				}),
+				createComment() {},
+				addEventListener() {}
+			},
+			matchMedia: () => ({ matches: false, addEventListener() {} }),
+			fetch: async url => {
+				assert.equal(url, '/api/auth/status');
+				return { ok: access !== null, json: async () => access };
+			}
+		});
+		const link = nav.children.find(item => item.href === '/activity');
+		assert.equal(link.hidden, true);
+		await new Promise(resolve => setImmediate(resolve));
+		assert.equal(link.hidden, !visible);
+	}
 });

@@ -48,10 +48,15 @@ export function createWorkerRegistry(directory, { clock = Date.now, mainControlK
 				const fd = openSync(lockFile, 'wx', 0o600);
 				try {
 					reload(true);
-					const result = fn();
+					// Mutate a copy and commit it only after the rename succeeds. A failed
+					// disk write therefore leaves memory on the last file that was written
+					// instead of ahead of it.
+					const draft = structuredClone(state);
+					const result = fn(draft);
 					const temp = file + '.' + process.pid + '.' + randomBytes(6).toString('hex') + '.tmp';
-					writeFileSync(temp, JSON.stringify(state, null, '\t') + '\n', { mode: 0o600 }); chmodSync(temp, 0o600);
+					writeFileSync(temp, JSON.stringify(draft, null, '\t') + '\n', { mode: 0o600 }); chmodSync(temp, 0o600);
 					renameSync(temp, file);
+					state = draft;
 					loadedAt = statSync(file).mtimeMs;
 					return result;
 				} finally { closeSync(fd); try { unlinkSync(lockFile); } catch {} }
@@ -63,21 +68,21 @@ export function createWorkerRegistry(directory, { clock = Date.now, mainControlK
 		}
 		throw fail('The relay worker registry is busy. Try again.', 409, 'RELAY_REGISTRY_BUSY');
 	}
-	const approved = () => { reload(); return Object.values(state.workers).find(worker => worker.state === 'approved') || null; };
+	const approved = (from = state) => Object.values(from.workers).find(worker => worker.state === 'approved') || null;
 	function createEnrolment(lifetimeSeconds = 600) {
-		return withLock(() => {
+		return withLock(draft => {
 			const token = randomBytes(32).toString('base64url');
-			state.enrolment = { hash: createHash('sha256').update(token).digest('hex'), expires: clock() + Math.max(60, Math.min(3600, Number(lifetimeSeconds) || 600)) * 1000, usedAt: 0 };
-			return { token, expires: state.enrolment.expires };
+			draft.enrolment = { hash: createHash('sha256').update(token).digest('hex'), expires: clock() + Math.max(60, Math.min(3600, Number(lifetimeSeconds) || 600)) * 1000, usedAt: 0 };
+			return { token, expires: draft.enrolment.expires };
 		});
 	}
 	function enrol(input = {}) {
-		return withLock(() => {
-			const enrolment = state.enrolment;
+		return withLock(draft => {
+			const enrolment = draft.enrolment;
 			if (!enrolment || enrolment.usedAt || enrolment.expires <= clock()) throw fail('This worker enrolment has expired. Create a new one.', 401, 'RELAY_ENROLMENT');
 			if (typeof input.token !== 'string' || !equalHash(input.token, enrolment.hash)) throw fail('The worker enrolment token is not valid.', 401, 'RELAY_ENROLMENT');
 			if (!safeText(input.workerId, 80) || !/^[A-Za-z0-9._:-]+$/.test(input.workerId)) throw fail('Choose a worker ID with letters, numbers, dot, colon, dash or underscore.');
-			if (Object.values(state.workers).some(worker => worker.workerId !== input.workerId && worker.state !== 'revoked')) throw fail('Only one relay worker can be registered. Revoke the existing worker first.', 409);
+			if (Object.values(draft.workers).some(worker => worker.workerId !== input.workerId && worker.state !== 'revoked')) throw fail('Only one relay worker can be registered. Revoke the existing worker first.', 409);
 			let key; try { key = readPublicKey(input.publicKey); } catch { throw fail('Send the worker Ed25519 public key.'); }
 			const peer = String(input.peer || '').replace(/^::ffff:/, '');
 			const worker = {
@@ -88,41 +93,41 @@ export function createWorkerRegistry(directory, { clock = Date.now, mainControlK
 				selfTest: input.selfTest && typeof input.selfTest === 'object' ? { ok: input.selfTest.ok === true, at: clock(), detail: safeText(input.selfTest.detail, 160) ? input.selfTest.detail : '' } : null,
 				registeredAt: clock(), approvedAt: 0, lastSeen: 0, lastHeartbeat: null, bytesOutTotal: 0
 			};
-			state.enrolment.usedAt = clock();
-			state.workers[worker.workerId] = worker;
+			draft.enrolment.usedAt = clock();
+			draft.workers[worker.workerId] = worker;
 			return publicView(worker);
 		});
 	}
 	function approve(workerId) {
-		return withLock(() => {
-			const worker = state.workers[workerId];
+		return withLock(draft => {
+			const worker = draft.workers[workerId];
 			if (!worker) throw fail('Unknown relay worker.', 404);
 			if (worker.state === 'approved') return publicView(worker);
 			if (worker.state === 'revoked') throw fail('This worker was revoked. Register it again with a new enrolment.', 409);
-			if (approved()) throw fail('Only one relay worker can be approved.', 409);
+			if (approved(draft)) throw fail('Only one relay worker can be approved.', 409);
 			worker.state = 'approved'; worker.approvedAt = clock();
 			return publicView(worker);
 		});
 	}
 	function revoke(workerId) {
-		return withLock(() => {
-			const worker = state.workers[workerId];
+		return withLock(draft => {
+			const worker = draft.workers[workerId];
 			if (!worker) throw fail('Unknown relay worker.', 404);
 			worker.state = 'revoked'; worker.revokedAt = clock();
 			return publicView(worker);
 		});
 	}
 	function rotate(workerId) {
-		return withLock(() => {
-			const worker = state.workers[workerId];
+		return withLock(draft => {
+			const worker = draft.workers[workerId];
 			if (!worker) throw fail('Unknown relay worker.', 404);
 			worker.state = 'pending'; worker.approvedAt = 0; worker.lastSeen = 0;
 			return publicView(worker);
 		});
 	}
 	function touch(workerId, values = {}) {
-		return withLock(() => {
-			const worker = state.workers[workerId];
+		return withLock(draft => {
+			const worker = draft.workers[workerId];
 			if (!worker || worker.state !== 'approved') throw fail('Relay worker is not approved.', 403);
 			worker.lastSeen = clock();
 			if (Number.isFinite(values.bytesOutTotal)) worker.bytesOutTotal = values.bytesOutTotal;
@@ -142,11 +147,18 @@ export function createWorkerRegistry(directory, { clock = Date.now, mainControlK
 	}
 	function status() {
 		reload();
-		const worker = Object.values(state.workers)[0] || null;
+		// Report the worker that matters: the approved one, otherwise the newest
+		// registration that is not revoked, otherwise nothing at all. A revoked
+		// entry must never stand in for a healthy approved worker.
+		const workers = Object.values(state.workers);
+		const worker = workers.find(entry => entry.state === 'approved')
+			|| workers.filter(entry => entry.state !== 'revoked').sort((a, b) => (b.registeredAt || 0) - (a.registeredAt || 0))[0]
+			|| null;
 		const enrolment = state.enrolment && !state.enrolment.usedAt && state.enrolment.expires > clock() ? { pending: true, expires: state.enrolment.expires } : null;
 		return { worker: publicView(worker), enrolment, approved: Boolean(approved()) };
 	}
 	function approvedWorker() {
+		reload();
 		const worker = approved();
 		if (!worker) return null;
 		return { ...publicView(worker), publicKey: worker.publicKey, peer: worker.peer, controlKeyId: mainControlKey ? fingerprint(mainControlKey?.privatePem || mainControlKey) : '' };

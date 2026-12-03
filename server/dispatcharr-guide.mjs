@@ -26,8 +26,16 @@ export function channelView(channel) {
 		Nonstop:channel.nonstop, Provider:'Dispatcharr', ...(artwork ? { Artwork:artwork } : {}), ImageTags:{} };
 }
 
+// Coarse "To Be Announced"/TBA blocks carry no real programme identity. When one
+// overlaps a genuine listing it is the placeholder that yields, not both rows.
+const isPlaceholderTitle = value => /^\s*(?:to\s+be\s+announced|t\.?\s*b\.?\s*a\.?)[\s.!?…]*$/i.test(String(value ?? ''));
+
+// A real container longer than this is allowed to absorb a shorter real row it
+// wholly contains (e.g. a live-event block emitted alongside the base schedule).
+const GUIDE_CONTAINER_MS = 3 * 3600000;
+
 export async function parseEpg(body, channels, now = Date.now(), historyDays = 0) {
-	const until = now + 24 * 3600000;
+	const until = now + Math.max(1, historyDays) * 86400000;
 	const wanted = new Set(channels.filter(c => !c.nonstop).map(c => c.epgId).filter(Boolean));
 	const listings = new Map([...wanted].map(id => [id, new Map()]));
 	const parser = sax.parser(true, { trim:false, normalize:false });
@@ -78,10 +86,32 @@ export async function parseEpg(body, channels, now = Date.now(), historyDays = 0
 	const result = channels.filter(c => !c.nonstop).map(channel => {
 		const entries = [...(listings.get(channel.epgId)?.values() || [])].sort((a,b) => a.start - b.start || a.end - b.end);
 		// Ambiguous overlapping listings are omitted, rather than choosing an invented winner.
+		// Two exceptions:
+		//  - a placeholder block overlapping a real programme drops only the placeholder and
+		//    keeps the real listing, without counting a conflict; real-vs-real and
+		//    placeholder-vs-placeholder overlaps still drop both sides and count as before.
+		//  - a short real programme wholly contained in a much longer (>3h) real container is
+		//    dropped in favour of the container (e.g. a live-event block over the base schedule),
+		//    again without counting a conflict. Containers of <=3h keep the split-friendly
+		//    drop-both behaviour.
 		const programmes = entries.filter((entry, i) => {
-			const overlap = entries.some((other, j) => j !== i && other.start < entry.end && other.end > entry.start);
-			if (overlap) conflicts++;
-			return !overlap;
+			const overlapping = entries.filter((other, j) => j !== i && other.start < entry.end && other.end > entry.start);
+			if (!overlapping.length) return true;
+			const placeholder = isPlaceholderTitle(entry.title);
+			if (!placeholder) {
+				// A real row wholly contained in a >3h real container yields to the container.
+				if (overlapping.some(other => !isPlaceholderTitle(other.title) && other.start <= entry.start && entry.end <= other.end && (other.end - other.start) > (entry.end - entry.start) && (other.end - other.start) > GUIDE_CONTAINER_MS)) return false;
+				const ambiguous = overlapping.some(other => {
+					if (isPlaceholderTitle(other.title) !== placeholder) return false;
+					// A >3h container keeping its slot over a shorter contained row is not a conflict.
+					return !(entry.start <= other.start && other.end <= entry.end && (entry.end - entry.start) > (other.end - other.start) && (entry.end - entry.start) > GUIDE_CONTAINER_MS);
+				});
+				if (ambiguous) { conflicts++; return false; }
+				return true;
+			}
+			const ambiguous = overlapping.some(other => isPlaceholderTitle(other.title) === placeholder);
+			if (ambiguous) { conflicts++; return false; }
+			return false;
 		}).map(entry => ({ Id:channel.id + ':' + entry.start, Name:entry.title, Overview:entry.description, StartDate:new Date(entry.start).toISOString(), EndDate:new Date(entry.end).toISOString(),
 			...(entry.EpisodeTitle?{EpisodeTitle:entry.EpisodeTitle}:{}),...(Number.isInteger(entry.ParentIndexNumber)?{ParentIndexNumber:entry.ParentIndexNumber,IndexNumber:entry.IndexNumber}:{}),
 			...(entry.IsMovie?{IsMovie:true,...(entry.ProductionYear?{ProductionYear:entry.ProductionYear}:{})}:{}) }));
@@ -114,10 +144,10 @@ export function createDispatcharrGuide(dispatcharr, fetcher = fetch, clock = Dat
 		pending = (async () => {
 			const channels = await dispatcharr.channels();
 			try {
-				const response = await fetcher(new URL('/output/epg?days=1&prev_days=7', dispatcharr.origin), { redirect:'error', signal:AbortSignal.timeout(45000) });
+				const response = await fetcher(new URL('/output/epg?days=8&prev_days=7', dispatcharr.origin), { redirect:'error', signal:AbortSignal.timeout(45000) });
 				if (!response.ok) throw Error('Guide unavailable');
-				const data = await parseEpg(response.body, channels, clock(), 7);
-				cached = { ...data, historyDays:7, fetchedAt:clock(), available:true, stale:false, provider:'Dispatcharr' };
+				const data = await parseEpg(response.body, channels, clock(), 8);
+				cached = { ...data, historyDays:8, fetchedAt:clock(), available:true, stale:false, provider:'Dispatcharr' };
 				if (archive) { try { await archive.ready; archive.merge(data.channels); void archive.flush(); } catch {} }
 				if(file)try{await writeFile(file+'.tmp',JSON.stringify(cached),{mode:0o600});await rename(file+'.tmp',file);}catch{}
 			} catch {
@@ -137,7 +167,7 @@ export function createDispatcharrGuide(dispatcharr, fetcher = fetch, clock = Dat
 	};
 	get.archive=async()=>{
 		await restored;
-		if(!cached||cached.historyDays!==7||clock()-cached.fetchedAt>120000)await refresh(true);
+		if(!cached||cached.historyDays!==8||clock()-cached.fetchedAt>120000)await refresh(true);
 		if(!archive)return cached;
 		try{
 			await archive.ready;

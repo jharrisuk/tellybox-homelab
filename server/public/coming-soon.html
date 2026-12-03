@@ -10,7 +10,7 @@
 	<link rel="stylesheet" href="/coming-soon.css?v=20261122c">
 	<script src="/visitor-ui.js" defer></script>
 	<script src="/coming-calendar.js?v=20261122c" defer></script>
-	<script src="/navigation.js" defer></script>
+	<script src="/navigation.js?v=20261202" defer></script>
 	<script src="/coming-soon.js?v=20261122c" defer></script>
 	<script src="/connection-status.js" defer></script>
 </head>
@@ -19,7 +19,7 @@
 		<a class="brand" href="/" aria-label="Tellybox home"><img class="brand-logo" src="/tellybox-wordmark.png" alt="Tellybox"></a>
 		<button class="menu-toggle" id="menuToggle" aria-controls="siteNavigation" aria-expanded="false"><span class="menu-icon" aria-hidden="true">&#9776;</span><span>Menu</span></button>
 		<div id="siteNavigation" class="navigation-panel">
-			<nav aria-label="Primary"><a class="nav-item" href="/">Home</a><a class="nav-item" href="/discover">Discover</a><a class="nav-item nav-coming active" href="/coming-soon" aria-current="page">Coming soon</a><a class="nav-item" href="/?view=movies">Films</a><a class="nav-item" href="/?view=tvshows">Series</a><a class="nav-item" href="/?view=livetv">Live TV</a><a class="nav-item" href="/?view=nonstop">24/7</a><a class="nav-item" href="/?view=recordings">Recordings</a><a class="nav-item" href="/search">Search</a><a class="nav-item" href="/activity">Activity</a></nav>
+			<nav aria-label="Primary"><a class="nav-item" href="/">Home</a><a class="nav-item" href="/discover">Discover</a><a class="nav-item nav-coming active" href="/coming-soon" aria-current="page">Coming soon</a><a class="nav-item" href="/?view=movies">Films</a><a class="nav-item" href="/?view=tvshows">Series</a><a class="nav-item" href="/?view=livetv">Live TV</a><a class="nav-item" href="/?view=nonstop">24/7</a><a class="nav-item" href="/?view=recordings">Recordings</a><a class="nav-item" href="/search">Search</a><a class="nav-item" href="/activity" hidden>Activity</a></nav>
 			<div class="account-actions"><a href="/settings" id="remoteSettings" hidden>Settings</a><button id="signOut" class="button quiet" hidden>Sign out</button></div>
 		</div>
 	</header>
@@ -29,10 +29,11 @@
 			<h1>Coming soon</h1>
 			<p>Upcoming episodes, films and televised sport. Dates can change; a title is watchable here when it arrives.</p>
 		</header>
+		<div class="brand-loading coming-page-loading" id="comingLoading" role="status" aria-label="Checking what’s coming up"><img src="/tellybox-mark.svg" alt=""><span class="loading-dots" aria-hidden="true">•••</span><p class="detail-loading-text">Checking what’s coming up…</p></div>
 				<section class="coming-calendar" id="comingCalendar" aria-label="Recently released and coming up in the next seven days">
 			<div class="calendar-heading"><h2>Recently released &amp; next 7 days</h2><span>Coming up</span></div>
 			<div class="calendar-groups" id="calendarDays"></div>
-			<p id="calendarSummary" class="calendar-summary" role="status">Checking what’s coming up…</p>
+			<p id="calendarSummary" class="calendar-summary" role="status"></p>
 		</section>
 <section class="coming-sport" id="comingSport" aria-label="Sport on TV" tabindex="-1">
 			<div class="sport-heading">
@@ -59,7 +60,7 @@
 				</div>
 			</div>
 		</section>
-		<p id="comingStatus" class="status" role="status">Checking what’s on the way…</p>
+		<p id="comingStatus" class="status" role="status"></p>
 		<section class="coming-browse" id="comingBrowse" aria-label="Browse all upcoming">
 			<div class="browse-heading">
 				<h2>Browse all upcoming</h2>

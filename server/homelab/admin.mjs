@@ -20,9 +20,23 @@ import { createQbittorrentSettings } from './qbittorrent-settings.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && timingSafeEqual(Buffer.from(hash(a)), Buffer.from(hash(b)));
+/** Drop entries whose expiry (a timestamp, or a bucket's `until`) has passed. */
+export function pruneExpired(store, now) {
+	let removed = 0;
+	for (const [key, value] of store) {
+		const expiry = typeof value === 'number' ? value : value?.until;
+		if (!(expiry > now)) { store.delete(key); removed++; }
+	}
+	return removed;
+}
 export function createSetup({ directory, apply = async () => {}, status = () => ({}), fetcher = fetch, clock = Date.now, allowedHosts = '', streams = null }) {
 	const hostAllowed=setupHosts(allowedHosts);
 	const app = express(), store = configStore(directory), sessions = new Map(), attempts = new Map(), relay = relayManager(directory);
+	// Expired login buckets used to survive until that same address signed in again,
+	// so one entry per source address was kept forever. Sweep them on the same clock
+	// as sessions, at most once a minute, and always after a successful sign-in.
+	const sweep = now => { pruneExpired(sessions, now); pruneExpired(attempts, now); };
+	let sweptAt = 0;
 	const dispatcharrStatus = createDispatcharrStatus({ store, directory, fetcher, clock });
 	// The media process writes activity to <HOMELAB_DATA>/access/activity.json,
 	// the same file the Activity page reads. The setup process only reads it,
@@ -70,7 +84,9 @@ export function createSetup({ directory, apply = async () => {}, status = () => 
 	app.get('/server-version.js', (req, res) => res.sendFile(fileURLToPath(new URL('../public/server-version.js', import.meta.url))));
 	app.get('/api/setup/status', (req, res) => res.json({ claimed: Boolean(owner) }));
 	app.post('/api/setup/login', (req, res) => {
-		const ip = req.socket.remoteAddress, now = clock(), old = attempts.get(ip);
+		const ip = req.socket.remoteAddress, now = clock();
+		if (now - sweptAt > 60000) { sweep(now); sweptAt = now; }
+		const old = attempts.get(ip);
 		const bucket = old && old.until > now ? old : { count: 0, until: now + 900000 };
 		attempts.set(ip, bucket);
 		if (++bucket.count > 8) return res.status(429).json({ error: 'Too many attempts. Wait 15 minutes.' });
@@ -84,7 +100,7 @@ export function createSetup({ directory, apply = async () => {}, status = () => 
 			atomicJson(bootstrapFile, { consumed: true });
 		} else if (!equal(scryptSync(password, owner.salt, 64).toString('hex'), owner.password)) return res.status(401).json({ error: 'Check your password.' });
 		attempts.delete(ip);
-		for (const [key, exp] of sessions) if (exp <= now) sessions.delete(key);
+		sweep(now);
 		if (sessions.size >= 32) sessions.delete(sessions.keys().next().value);
 		const token = randomBytes(32).toString('hex'); sessions.set(hash(token), now + 3600000);
 		res.cookie('tellybox_setup', token, { httpOnly: true, sameSite: 'strict', path: '/', maxAge: 3600000 });
@@ -181,6 +197,63 @@ export function createSetup({ directory, apply = async () => {}, status = () => 
 			return res.status(error.status || 500).json({ error: error.status ? error.message : 'The Home Assistant token could not be changed.' });
 		}
 	});
+	// The assistant switch is the same auth-data/agent.json the media process
+	// reads. The gateway is the only writer: this setup page bridges to
+	// /api/agent/config so the audit line is produced once, and returns 503
+	// rather than writing the file directly when the gateway is down.
+	const agentFile = path.join(directory, 'access', 'agent.json');
+	const agentDisabled = path.join(directory, 'access', 'agent-disabled');
+	const agentModel = process.env.AGENT_MODEL || 'deepseek/deepseek-flash';
+	const mainOrigin = `http://127.0.0.1:${Number(process.env.PORT || 8082)}`;
+	function agentFileState() {
+		try { return { enabled: JSON.parse(readFileSync(agentFile, 'utf8'))?.enabled === true }; }
+		catch { return { enabled: false }; }
+	}
+	async function gatewayAgent(method = 'GET', body) {
+		try {
+			const response = await fetcher(mainOrigin + '/api/agent/config', {
+				method,
+				headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), Origin: mainOrigin },
+				body: body ? JSON.stringify(body) : undefined,
+				signal: AbortSignal.timeout(2500),
+				redirect: 'error'
+			});
+			if (!response.ok) { try { await response.body?.cancel(); } catch { /* ignore */ } return null; }
+			return await response.json();
+		} catch { return null; }
+	}
+	async function agentStatus() {
+		const gateway = await gatewayAgent();
+		const file = agentFileState();
+		let reachable = false;
+		try {
+			const response = await fetcher('http://tellybox-agent:49374/api/info', { signal: AbortSignal.timeout(2000), redirect: 'error' });
+			reachable = [200, 401, 403].includes(response.status);
+			try { await response.body?.cancel(); } catch { /* ignore */ }
+		} catch { /* not reachable */ }
+		return {
+			enabled: gateway?.enabled === true || (gateway === null && file.enabled),
+			killSwitch: gateway?.killSwitch === true || existsSync(agentDisabled),
+			envDisabled: gateway?.envDisabled === true,
+			available: gateway?.available === true || reachable,
+			reachable,
+			model: gateway?.model || agentModel,
+			keyConfigured: typeof gateway?.keyConfigured === 'boolean' ? gateway.keyConfigured : null,
+			gateway: gateway !== null
+		};
+	}
+	app.get('/api/setup/agent', async (req, res) => {
+		res.set('Cache-Control', 'no-store');
+		res.json(await agentStatus());
+	});
+	app.post('/api/setup/agent', async (req, res) => {
+		res.set('Cache-Control', 'no-store');
+		if (req.body?.action === 'test') return res.json(await agentStatus());
+		if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'Choose whether the assistant is on.' });
+		const gateway = await gatewayAgent('POST', { enabled: req.body.enabled });
+		if (!gateway) return res.status(503).json({ error: 'The main Tellybox gateway is not running. Start the new server before changing the assistant.' });
+		res.json(await agentStatus());
+	});
 	// The refresh job on the nightly host gets its own writable ingest token.
 	// The route mirrors the Home Assistant lifecycle exactly and is protected
 	// by the same owner-session guard on /api/setup.
@@ -243,8 +316,14 @@ export function createSetup({ directory, apply = async () => {}, status = () => 
 				}
 			} catch {}
 			const block = relayMediaCaddyBlock({ mediaPort: body.mediaPort || 18086, localOrigin: config.network.localOrigin, localOrigins });
+			// The relay block must land in the public site, not the first `handle {`
+			// in a multi-site Caddyfile. A non-hostname origin falls back to the
+			// no-site path, which the script warns about.
+			let publicHost = '';
+			try { publicHost = new URL(config.network.publicOrigin).hostname; } catch {}
+			const site = /^[A-Za-z0-9.*_-]+$/.test(publicHost) ? publicHost : '';
 			return res.json({ caddy: block,
-				caddyScript: scopedCaddyScript({ mediaPort: body.mediaPort || 18086, block }),
+				caddyScript: scopedCaddyScript({ mediaPort: body.mediaPort || 18086, block, site }),
 				mainControlScript: mainWorkerControlScript({ mainPort: 8083 }),
 				controlActivationScript: workerActivationScript({ controlPort: body.controlPort || 18087 }),
 				...workerDeployment({ worker: { ...body, mainControlKeyFile: '/data/main-control-public.pem' },

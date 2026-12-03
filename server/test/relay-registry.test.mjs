@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, readdirSync, mkdirSync, writeFileSync } from 'node:fs';
 import { generateKeyPairSync } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -50,7 +50,8 @@ test('stale registry instances cannot overwrite approval or resurrection a revok
 	assert.equal(stale.status().approved, true);
 	f.registry.revoke('worker-1');
 	assert.throws(() => stale.touch('worker-1'), /not approved/);
-	assert.equal(stale.status().worker.state, 'revoked');
+	// A revoked worker is history: the status is empty rather than reporting it as the live worker.
+	assert.equal(stale.status().worker, null);
 	const a = f.registry.createEnrolment(), b = stale.createEnrolment();
 	assert.throws(() => f.registry.enrol({ ...worker(keys()), token: a.token, workerId: 'worker-2' }), /not valid/);
 	assert.ok(b.token);
@@ -67,4 +68,53 @@ test('registry rejects credential-bearing or non-private control addresses', t =
 	for (const controlUrl of ['http://user:secret@100.100.10.20:18087', 'http://100.100.10.20:18087/path', 'http://100.100.10.20:18087/?x=1', 'http://100.100.10.20']) {
 		assert.throws(() => f.registry.enrol({ ...worker(keys()), token, controlUrl }));
 	}
+});
+test('status prefers the approved worker over a revoked one, and reports none when all are revoked', t => {
+	const f = fixture(t), first = f.registry.createEnrolment();
+	f.registry.enrol({ ...worker(keys()), token: first.token });
+	f.registry.approve('worker-1');
+	f.registry.revoke('worker-1');
+	// Revoking the only worker leaves no live worker. Reporting the revoked entry made
+	// the admin readiness check fail even after a healthy worker was registered.
+	assert.equal(f.registry.status().worker, null);
+	assert.equal(f.registry.status().approved, false);
+	f.advance(1);
+	const second = f.registry.createEnrolment();
+	f.registry.enrol({ ...worker(keys()), token: second.token, workerId: 'worker-2' });
+	assert.equal(f.registry.status().worker.workerId, 'worker-2');
+	f.registry.approve('worker-2');
+	const status = f.registry.status();
+	assert.equal(status.approved, true);
+	assert.equal(status.worker.workerId, 'worker-2');
+	assert.equal(status.worker.state, 'approved');
+});
+
+test('the newest non-revoked registration is reported when nothing is approved', t => {
+	const dir = mkdtempSync(path.join(os.tmpdir(), 'relay-registry-'));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	mkdirSync(path.join(dir, 'relay'));
+	writeFileSync(path.join(dir, 'relay', 'workers.json'), JSON.stringify({ version: 1, enrolment: null, workers: {
+		older: { workerId: 'older', state: 'pending', registeredAt: 100 },
+		newer: { workerId: 'newer', state: 'pending', registeredAt: 200 }
+	} }));
+	const registry = createWorkerRegistry(dir, { clock: () => 1_000_000 });
+	const status = registry.status();
+	assert.equal(status.worker.workerId, 'newer');
+	assert.equal(status.approved, false);
+});
+
+test('a failed registry write leaves memory on the last committed state', t => {
+	const f = fixture(t), first = f.registry.createEnrolment();
+	f.registry.enrol({ ...worker(keys()), token: first.token });
+	f.registry.approve('worker-1');
+	const before = f.registry.status();
+	assert.equal(before.worker.state, 'approved');
+	// The commit now fails: rename over a directory is refused by the filesystem.
+	const file = path.join(f.dir, 'relay', 'workers.json');
+	rmSync(file); mkdirSync(file);
+	assert.throws(() => f.registry.revoke('worker-1'));
+	// Memory must not be ahead of the file that is still on disk.
+	assert.deepEqual(f.registry.status(), before);
+	assert.equal(f.registry.status().worker.state, 'approved');
+	assert.equal(f.registry.status().approved, true);
 });

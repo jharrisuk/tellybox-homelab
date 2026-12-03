@@ -70,6 +70,29 @@ test('migration preserves published updates and cached captions, excluding unfin
 	assert.equal(existsSync(path.join(f.directory,'media/recordings')),false);
 	assert.equal(result.preservedFiles.length,4);
 });
+test('migration completes when the source installation already holds the generated files',t=>{
+	const f=fixture(t);
+	// A real installation contains every file materialize() writes. Copying them again
+	// threw EEXIST half-way through and left a destination the next run refused.
+	atomicJson(path.join(f.mediaDirectory,'capabilities.json'),{marker:'old-capabilities'});
+	atomicJson(path.join(f.accessDirectory,'push-gateway.json'),{enabled:true,marker:'old-push'});
+	atomicJson(path.join(f.accessDirectory,'relay-media.json'),{enabled:true,workerKey:'old-worker-key',marker:'old-relay'});
+	atomicJson(path.join(f.accessDirectory,'apps.json'),{fixture:'apps'});
+	const report=migrateLegacy(f);
+	assert.equal(report.status,'prepared-not-applied');
+	const preserved=report.preservedFiles.map(entry=>entry.file);
+	for(const name of ['media/capabilities.json','access/push-gateway.json','access/relay-media.json'])assert.equal(preserved.includes(name),false,name+' is generated, not copied');
+	assert.deepEqual(json(path.join(f.directory,'access/apps.json')),{fixture:'apps'});
+	// The three files come from the imported configuration, not from the old installation.
+	for(const [relative,marker] of [['media/capabilities.json','old-capabilities'],['access/push-gateway.json','old-push'],['access/relay-media.json','old-relay']]) {
+		const copied=json(path.join(f.directory,relative));
+		assert.equal(copied.marker,undefined,relative+' must be regenerated');
+		assert.equal(typeof copied.enabled==='boolean'||typeof copied.library==='boolean',true,relative+' keeps its generated shape');
+	}
+	// The old installation is never modified.
+	assert.equal(json(path.join(f.accessDirectory,'relay-media.json')).workerKey,'old-worker-key');
+	assert.equal(existsSync(path.join(f.directory,'migration-report.json')),true);
+});
 test('failed apply restores the previous revision and does not apply a saved draft on reboot',async t=>{
 	const f=fixture(t);mkdirSync(f.directory);
 	const store=configStore(f.directory), launched=[];let failNext=false;

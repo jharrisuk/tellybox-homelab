@@ -50,6 +50,26 @@ function configuredSetupOrigin(value) {
 	return { origin: url.origin, port: Number(url.port) || (url.protocol === 'https:' ? 443 : 80) };
 }
 
+/**
+ * "At home" is a property of the network, not of which of our hostnames was used.
+ * The home relay reaches this server under several names; the client address is
+ * what actually proves the viewer is home, so any configured public origin is an
+ * acceptable carrier.
+ */
+export function homeOrigins(publicOrigin, aliases) {
+	const list = new Set();
+	for (const value of [publicOrigin, ...String(aliases || '').split(',')]) {
+		const text = String(value || '').trim();
+		if (!text) continue;
+		try {
+			const url = new URL(text);
+			if (url.protocol !== 'https:') continue;
+			list.add(url.origin);
+		} catch { /* ignore malformed aliases */ }
+	}
+	return list;
+}
+
 export function installAuth(app, options) {
 	const { directory, publicDirectory, localPort = 8082, publicOrigin = '', localNetworks = [], localHosts = ['localhost', '127.0.0.1'] } = options;
 	const passwordPath = path.join(directory, 'password.json');
@@ -64,6 +84,7 @@ export function installAuth(app, options) {
 	const attempts = new Map();
 	const responses = new Map();
 	const homeTrustedProxies = String(options.homeTrustedProxy || '').split(',').map(value => value.trim()).filter(Boolean);
+	const publicHomeOrigins = homeOrigins(publicOrigin, options.publicOriginAliases);
 	const audit = options.audit;
 	let revokeEpoch = 0;
 	let busy = 0;
@@ -78,7 +99,7 @@ export function installAuth(app, options) {
 	function home(req) {
 		const peer = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
 		return Boolean(options.homeNetwork && homeTrustedProxies.includes(peer) && trustedProxy(req)
-			&& publicOrigin.startsWith('https://') && origin(req) === publicOrigin
+			&& publicOrigin.startsWith('https://') && publicHomeOrigins.has(origin(req))
 			&& options.homeNetwork.matches(req.get(options.clientIpHeader || 'cf-connecting-ip')));
 	}
 	const setupPortValue = Number(options.setupPort ?? process.env.SETUP_PORT ?? setupPortDefault);
@@ -420,7 +441,19 @@ export function installAuth(app, options) {
 		if (!ownerAdmin(req) && !home(req)) return res.status(403).json({ error: 'Activity is available to installation administrators only.' });
 		res.sendFile(path.join(publicDirectory, 'activity.html'));
 	});
-	const activityReader = (req, res, next) => home(req) ? next() : apps.requireAdmin(req, res, next);
+	// The full log uses the same audience as the Activity page: the household
+	// at home, or an installation administrator. `apps.requireAdmin` alone
+	// rejected a remote owner-password session even though ownerAdmin accepts
+	// it for the page and the summary, which left the button working but the
+	// log API returning 403.
+	const activityReader = (req, res, next) => {
+		// A request that carries app credentials is judged by the app role alone,
+		// exactly as before: a viewer token on the LAN must not inherit owner
+		// access just because the socket is local.
+		if (req.get('authorization') || req.get('x-jserver-app')) return apps.requireAdmin(req, res, next);
+		if (ownerAdmin(req) || home(req)) return next();
+		return res.status(403).json({ error: 'Activity is available to installation administrators only.' });
+	};
 	app.get('/api/activity', activityReader, (req, res) => {
 		res.set('Cache-Control', 'no-store');
 		const config = read(passwordPath, null);
@@ -557,13 +590,16 @@ export function installAuth(app, options) {
 	app.get('/api/capabilities', (req, res) => {
 		res.setHeader('Cache-Control', 'no-store');
 		const playbackDefaults = options.playbackDefaults?.status() || { englishSubtitles:false, autoNext:false, skipIntros:false };
-		res.json({ ...options.installationCapabilities, playbackDefaults, canShare:canShare(req),canDownload:(options.remoteControls?.allowed(req.jserverViewer)??true)&&(options.accountLimits?.allowed(req.jserverViewer,true)??true) });
+		// Reported live rather than at boot: when the WAN is down the app hides the
+		// sections that cannot work instead of offering buttons that fail.
+		const upstream = options.upstreamStatus?.();
+		res.json({ ...options.installationCapabilities, playbackDefaults, canShare:canShare(req),canDownload:(options.remoteControls?.allowed(req.jserverViewer)??true)&&(options.accountLimits?.allowed(req.jserverViewer,true)??true), ...(upstream ? { upstream } : {}) });
 	});
 	app.use('/api/shares', (req, res, next) => {
 		if (!canShare(req)) return res.status(403).json({ error: 'Sharing is available to administrators or at home.' });
 		next();
 	});
-	return { viewerAccount: viewer => viewer?.deviceId ? {...viewer,personId:undefined,personName:undefined,...people.device(viewer.deviceId)} : viewer, identity, isLocal: local, isHome: req => local(req) || home(req), isOwnerAdmin: ownerAdmin, revokeOwner: disconnect, validOwner: key => key === 'local' || (key.startsWith('email:') ? people.validOwner(key) : key.startsWith('share:') ? Boolean(options.validShareOwner?.(key)) : key.startsWith('app:') ? apps.validOwner(key) : key.startsWith('home:') ? Boolean(options.homeNetwork?.matches(key.slice(5))) : (() => {
+	return { resolveApp: apps.resolve, viewerAccount: viewer => viewer?.deviceId ? {...viewer,personId:undefined,personName:undefined,...people.device(viewer.deviceId)} : viewer, identity, isLocal: local, isHome: req => local(req) || home(req), isOwnerAdmin: ownerAdmin, revokeOwner: disconnect, validOwner: key => key === 'local' || (key.startsWith('email:') ? people.validOwner(key) : key.startsWith('share:') ? Boolean(options.validShareOwner?.(key)) : key.startsWith('app:') ? apps.validOwner(key) : key.startsWith('home:') ? Boolean(options.homeNetwork?.matches(key.slice(5))) : (() => {
 		const config = read(passwordPath, null);
 		const session = read(sessionPath, {})[key];
 		return Boolean(config && session && session.expires > Date.now() && session.version === config.version);

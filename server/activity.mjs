@@ -6,6 +6,96 @@ import { randomUUID } from 'node:crypto';
 const retention = 30 * 86400000;
 const limit = 5000;
 
+export const LIVE_SWITCH_POLL_MS = 5000;
+const LIVE_SWITCH_TIMEOUT_MS = 2000;
+const LIVE_SWITCH_NOTICE_MS = 20000;
+const LIVE_SWITCH_ACTIVE_MS = 30000;
+const CHANNEL_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+
+function liveChannelId(session) {
+	if (!session.live || !session.direct || session.relayLeaseId || session.stopping) return null;
+	const id = /^dispatch-live-(.+)$/.exec(session.itemId)?.[1];
+	return CHANNEL_UUID.test(id ?? '') ? id.toLowerCase() : null;
+}
+
+function liveStreamRows(data) {
+	if (!Array.isArray(data?.live?.channels)) return null;
+	const rows = new Map();
+	for (const row of data.live.channels) {
+		if (typeof row?.channel_id !== 'string' || !CHANNEL_UUID.test(row.channel_id)) continue;
+		const channel = row.channel_id.toLowerCase();
+		if (row.client_count === 0 || row.client_count === '0') continue;
+		const stream = row.stream_id ?? row.metadata?.stream_id;
+		const streamId = typeof stream === 'string' || Number.isSafeInteger(stream) ? String(stream) : '';
+		// Duplicate rows cannot establish which source the channel is using.
+		rows.set(channel, rows.has(channel) || !/^[1-9]\d{0,19}$/.test(streamId)
+			? null : { streamId });
+	}
+	return rows;
+}
+
+/** Ephemeral notices for direct live sessions attached to this Dispatcharr instance. */
+export function createLiveSwitchMonitor({ sessions, readStats, clock = Date.now }) {
+	const states = new WeakMap();
+	let busy = false;
+	let nextPollAt = 0;
+
+	async function poll() {
+		const started = clock();
+		if (busy || started < nextPollAt) return;
+		const targets = [];
+		for (const session of sessions.values()) {
+			const channel = liveChannelId(session);
+			if (channel && started - session.updated < LIVE_SWITCH_ACTIVE_MS) targets.push({ session, channel });
+			else states.delete(session);
+		}
+		if (!targets.length) return;
+		busy = true;
+		nextPollAt = started + LIVE_SWITCH_POLL_MS;
+		const signal = AbortSignal.timeout(LIVE_SWITCH_TIMEOUT_MS);
+		try {
+			let rows = null;
+			try { rows = liveStreamRows(await readStats(signal)); } catch { /* Advisory only. */ }
+			const now = clock();
+			if (signal.aborted || now - started >= LIVE_SWITCH_TIMEOUT_MS) rows = null;
+			for (const { session, channel } of targets) {
+				if (sessions.get(session.id) !== session || liveChannelId(session) !== channel) continue;
+				const previous = states.get(session);
+				const row = rows?.get(channel);
+				if (!row) {
+					// Only a successful snapshot with a missing channel earns grace.
+					// Failed, late or ambiguous observations invalidate the baseline.
+					if (rows && !rows.has(channel) && previous?.channel === channel && !previous.missed
+						&& now - previous.observedAt <= LIVE_SWITCH_POLL_MS + LIVE_SWITCH_TIMEOUT_MS) {
+						previous.missed = true;
+						continue;
+					}
+					states.delete(session);
+					continue;
+				}
+				const continuous = previous?.channel === channel
+					&& now - previous.observedAt <= LIVE_SWITCH_POLL_MS * (previous.missed ? 2 : 1) + LIVE_SWITCH_TIMEOUT_MS;
+				const noticeUntil = continuous
+					? (previous.streamId === row.streamId ? previous.noticeUntil : now + LIVE_SWITCH_NOTICE_MS)
+					: 0;
+				states.set(session, { ...row, channel, noticeUntil, observedAt: now });
+			}
+		} finally {
+			busy = false;
+		}
+	}
+
+	function take(session) {
+		const state = states.get(session);
+		if (!state || sessions.get(session.id) !== session || liveChannelId(session) !== state.channel
+			|| clock() >= state.noticeUntil) return false;
+		state.noticeUntil = 0;
+		return true;
+	}
+
+	return { poll, take };
+}
+
 function safeText(value, max = 240) {
 	if (typeof value !== 'string') return '';
 	return value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max);
@@ -231,6 +321,7 @@ export function createActivity(directory, metrics = {}) {
 				downloads: currentDownloads.length,
 				plays: day.filter(entry => entry.type === 'playback' && entry.purpose !== 'download').length,
 				failed: day.filter(entry => ['login_failed', 'login_throttled'].includes(entry.type)).length,
+				playFailed: day.filter(entry => entry.type === 'play_failed').length,
 				remoteIps: new Set(day.filter(entry => !entry.local && ['login_success', 'playback'].includes(entry.type)).map(entry => entry.ip)).size
 			} };
 	}
@@ -276,6 +367,7 @@ export function createActivity(directory, metrics = {}) {
 				downloads: safeNumber(current.stats?.downloads),
 				plays: safeNumber(current.stats?.plays),
 				failed: safeNumber(current.stats?.failed),
+				playFailed: safeNumber(current.stats?.playFailed),
 				remoteIps: safeNumber(current.stats?.remoteIps)
 			},
 			bandwidth,
