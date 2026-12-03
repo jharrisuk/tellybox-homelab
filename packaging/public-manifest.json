@@ -1,6 +1,6 @@
 {
 	"format": 1,
-	"serverVersion": "0.26.11",
+	"serverVersion": "0.26.111",
 	"files": [
 		{
 			"path": ".env.example",
@@ -59,13 +59,13 @@
 		},
 		{
 			"path": "docs/build-guide.mjs",
-			"bytes": 34834,
-			"sha256": "29d4c9323d80dbc3239e935397177b3d533aefde9381944bc0927e5629824c76"
+			"bytes": 35062,
+			"sha256": "7f2a04df39636dc0033472640de397ebe3be7e31972309356fb63f8c83f7f780"
 		},
 		{
 			"path": "docs/CHANGELOG.md",
-			"bytes": 108758,
-			"sha256": "36ec92e6e725b285234dfdf67ac8d6165ddd25b675ab4f0d9f6a657e1d639113"
+			"bytes": 109087,
+			"sha256": "9c1604dcedcb79715427f9761acae1ae093244d472320d8bb361be0e9aa02d53"
 		},
 		{
 			"path": "docs/guide-extra.css",
@@ -119,8 +119,8 @@
 		},
 		{
 			"path": "docs/site/index.html",
-			"bytes": 60056,
-			"sha256": "fb60adacd057cbe16fb7471e9a4e9364090592b98bbea26898d0910e9bcd58d4"
+			"bytes": 60285,
+			"sha256": "ac4b874f52c9d4a75783cda541f08d2a4c251e023f88b48369eaee2333c5815d"
 		},
 		{
 			"path": "docs/story.html",
@@ -729,13 +729,13 @@
 		},
 		{
 			"path": "server/package-lock.json",
-			"bytes": 31625,
-			"sha256": "1136c6947a02c262271ee38e5008a239d1ef04b3d8257894ca7e179037a45aca"
+			"bytes": 31627,
+			"sha256": "ea42a8b00fd3bbed2c56b3e4f73f04adace612ea4616968c094b065baf5a0a03"
 		},
 		{
 			"path": "server/package.json",
-			"bytes": 354,
-			"sha256": "acdf6e4a616b40cb54139739a75894d62847ed036c206954893078a0f5e59778"
+			"bytes": 355,
+			"sha256": "f0ae6eb8713a2f2e1b7e4f26e0ca08ef3deb4abdacf389f45f26bfbe870cd240"
 		},
 		{
 			"path": "server/paused-enforcer.mjs",
@@ -989,8 +989,8 @@
 		},
 		{
 			"path": "server/public/navigation.js",
-			"bytes": 8858,
-			"sha256": "b06f78fef1a0c51335658058d01cca51fdd185b1bee7c4ef3087b776d7c59234"
+			"bytes": 9123,
+			"sha256": "9c5404fe86bfc6bb5452c24bef687f84f61aca9e077cf9e6a121ec3b4983acc7"
 		},
 		{
 			"path": "server/public/paused-timeout-settings.js",
@@ -3334,8 +3334,8 @@
 		},
 		{
 			"path": "server/test/web-preferences.test.mjs",
-			"bytes": 14895,
-			"sha256": "531ae40e54a180ccba90f296487d2f58ee52ec586c745cbe10245e083d980636"
+			"bytes": 16235,
+			"sha256": "7488b62405fbf6f1873c8a52923d3d29bff564e038b200f8c2ebdbe6728fe099"
 		},
 		{
 			"path": "server/test/web-ux-audit-browser.mjs",

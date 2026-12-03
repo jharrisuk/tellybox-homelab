@@ -170,10 +170,13 @@ function fakeNode(properties = {}) {
 	return node;
 }
 
-test('the admin assistant launcher is hidden for viewers, disabled and assistant/share pages', async () => {
+test('the assistant launcher follows the server on/off state for viewers and admins', async () => {
 	const style = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
-	assert.match(navigationSource, /role === 'admin' && state\.enabled === true/);
+	assert.match(navigationSource, /link\.hidden = state\.enabled !== true/);
+	assert.equal(navigationSource.includes("state.role === 'admin' && state.enabled === true"), false, 'the launcher is not admin-only');
 	assert.match(navigationSource, /aria-label', 'Ask Tellybox'/);
+	assert.match(navigationSource, /createElement\('button'\)/, 'the launcher still opens the popup first');
+	assert.match(navigationSource, /location\.href = '\/agent'/, '/agent stays the fallback route for every role');
 	assert.match(style, /\.agent-launcher/);
 	assert.match(style, /width: 48px/);
 	assert.match(style, /env\(safe-area-inset-bottom/);
@@ -222,12 +225,25 @@ test('the admin assistant launcher is hidden for viewers, disabled and assistant
 	assert.equal(admin.hidden, false);
 	assert.equal(admin.href, '', 'the launcher opens the popup, not /agent');
 	assert.equal(admin.attributes['aria-label'], 'Ask Tellybox');
-	assert.equal((await run('/', { role: 'viewer', enabled: true })).hidden, true);
+
+	const viewer = await run('/', { role: 'viewer', enabled: true });
+	assert.ok(viewer, 'an approved viewer gets the launcher');
+	assert.equal(viewer.hidden, false, 'an enabled assistant is offered to viewers too');
+	assert.equal(viewer.href, '', 'a viewer opens the same popup; /agent is the fallback');
+	assert.equal(viewer.attributes['aria-label'], 'Ask Tellybox');
+
+	assert.equal((await run('/', { role: 'viewer', enabled: false })).hidden, true, 'a switched-off assistant hides the viewer launcher');
+	assert.equal((await run('/', { role: 'viewer', enabled: false, killSwitch: true })).hidden, true, 'the kill switch hides the viewer launcher');
 	assert.equal((await run('/', { role: 'admin', enabled: false })).hidden, true);
+	assert.equal((await run('/', { role: 'admin', enabled: false, killSwitch: true })).hidden, true, 'the kill switch hides the admin launcher');
+	assert.equal((await run('/', { role: 'viewer' })).hidden, true, 'a missing enabled flag fails closed');
+	assert.equal((await run('/', null)).hidden, true, 'a failed state read leaves the launcher hidden');
+
+	assert.equal(await run('/agent', { role: 'viewer', enabled: true }), null);
 	assert.equal(await run('/agent', { role: 'admin', enabled: true }), null);
-	assert.equal(await run('/login', { role: 'admin', enabled: true }), null);
-	assert.equal(await run('/share/abc', { role: 'admin', enabled: true }), null);
-	assert.equal(await run('/share-player.html', { role: 'admin', enabled: true }), null);
+	assert.equal(await run('/login', { role: 'viewer', enabled: true }), null);
+	assert.equal(await run('/share/abc', { role: 'viewer', enabled: true }), null);
+	assert.equal(await run('/share-player.html', { role: 'viewer', enabled: true }), null);
 });
 
 test('the shared topbar is one canonical line and includes the 132 Activity entry', async () => {

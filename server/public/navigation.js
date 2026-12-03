@@ -118,9 +118,13 @@
 	mobile.addEventListener('change', syncLayout);
 	syncLayout();
 
-	// Admin-only chat launcher. It is hidden until /api/agent/state confirms an
-	// enabled admin, and it is never added on the assistant, login or share pages.
-	// It opens the webchat popup lazily; /agent remains the full-page fallback.
+	// Shared chat launcher. It is hidden until /api/agent/state confirms the
+	// assistant is enabled; `enabled` already folds in the kill switch and the
+	// environment disable, so an off assistant removes the launcher for everyone.
+	// Approved viewers get the same popup and send read-only prompts: the server's
+	// family profile (restricted tools, limits, scrubbed output) protects them.
+	// It is never added on the assistant, login or share pages. It opens the
+	// webchat popup lazily; /agent remains the full-page fallback.
 	function assistantLauncher() {
 		if (!document.body || document.querySelector('.agent-launcher')) return;
 		const path = location.pathname || '';
@@ -158,7 +162,7 @@
 		document.body.appendChild(link);
 		fetch('/api/agent/state', { cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } })
 			.then(response => response.ok ? response.json() : null)
-			.then(state => { if (state) link.hidden = !(state.role === 'admin' && state.enabled === true); })
+			.then(state => { if (state) link.hidden = state.enabled !== true; })
 			.catch(() => {});
 	}
 

@@ -1,6 +1,6 @@
 {
   "name": "tellybox-homelab",
-  "version": "0.26.11",
+  "version": "0.26.111",
   "private": true,
   "type": "module",
   "scripts": {

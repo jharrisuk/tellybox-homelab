@@ -1,4 +1,4 @@
-## Server 0.26.11 - 3 December 2026
+## Server 0.26.111 - 3 December 2026
 
 ### The public page now matches what you can install
 
@@ -6,9 +6,15 @@ The guide advertises the published Android release and the public source tag, wi
 download buttons above the fold. The export refuses to ship a page that names a
 different version.
 
-The 0.26.75 apps bring the fixed TV navigation rail, a readable still-watching
-prompt, a branded full-screen retry when a connection drops, and the phone's
-dislike wording.
+The 0.26.75 and 0.26.76 apps bring the fixed TV navigation rail, a readable
+still-watching prompt, a branded full-screen retry when a connection drops, and
+the phone's dislike wording.
+
+The 0.26.76 apps open the assistant to approved viewers on the phone and the
+web. Non-admins get the restricted household profile: read-only tools, rate
+limits, scrubbed transcripts, and the administrator's kill switch. A viewer who
+cannot use it is told to ask an administrator, not sent to admin Server
+settings.
 
 ## Server 0.26.110
 
