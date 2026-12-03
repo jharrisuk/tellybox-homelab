@@ -183,7 +183,7 @@ test('auth failure, transport failure, timeout, malformed and oversized response
 		{ name: 'malformed', handler: () => new Response('{"live":', { status: 200 }), state: 'invalid', reachable: true, notice: 'Dispatcharr returned an unreadable status response.' },
 		{ name: 'empty', handler: () => json({}), state: 'invalid', reachable: true, notice: 'Dispatcharr returned an unreadable status response.' },
 		{ name: 'schema', handler: () => json({ live: {}, vod: {} }), state: 'invalid', reachable: true, notice: 'Dispatcharr returned an unreadable status response.' },
-		{ name: 'oversized', handler: () => json({ live: { channels: 1 }, pad: 'RAW-UPSTREAM-MARKER'.repeat(20000) }), state: 'invalid', reachable: true, notice: 'Dispatcharr returned an unexpectedly large status response.' }
+		{ name: 'oversized', handler: () => json({ live: { channels: 1 }, pad: 'RAW-UPSTREAM-MARKER'.repeat(5000) }), state: 'invalid', reachable: true, notice: 'Dispatcharr returned an unexpectedly large status response.' }
 	];
 	for (const item of cases) {
 		const f = await fixture(t, { fetcher: item.handler, clock: () => BASE_TIME });

@@ -6,12 +6,7 @@ import { readFile, stat } from 'node:fs/promises';
 // configuration, touches provider playback, or proxies a caller supplied URL.
 const CACHE_MS = 15000;
 const TIMEOUT_MS = 10000;
-// The /proxy/stats/ document feeds both the status card and the Activity
-// monitor. Both must share one limit: a document the monitor accepts must not
-// leave status permanently "too large". Chosen: 256 KB, the limit Activity
-// already used, because a real statistics document sits well under it while
-// 64 KB already rejected valid documents.
-export const DISPATCHARR_BODY_LIMIT = 256 * 1024;
+const BODY_LIMIT = 64 * 1024;
 const FILE_LIMIT = 64 * 1024 * 1024;
 const SOURCES = ['onThisServer', 'relay', 'anotherServer'];
 const NOTICE = {
@@ -208,7 +203,7 @@ export function createDispatcharrStatus({ store, directory, fetcher = fetch, clo
 			return { ok: false, state: 'unreachable', reachable, checkedAt, stats: emptyStats(), notice: NOTICE.upstream };
 		}
 		let text;
-		try { text = await readLimited(response, DISPATCHARR_BODY_LIMIT); }
+		try { text = await readLimited(response, BODY_LIMIT); }
 		catch (error) {
 			return { ok: false, state: 'invalid', reachable, checkedAt, stats: emptyStats(), notice: error?.code === 'too-large' ? NOTICE.tooLarge : NOTICE.invalid };
 		}

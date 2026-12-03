@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
-import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { generateKeyPairSync } from 'node:crypto';
 import { once } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,19 +20,12 @@ test('VOD relay initial and replacement requests echo the effective quality rung
 	const dispatcharr = upstream.listen(0, '127.0.0.1'); await once(dispatcharr, 'listening');
 	const dispatcharrUrl = 'http://127.0.0.1:' + dispatcharr.address().port;
 	const prepared = [];
-	const replacements = [];
-	let replaceBarrier;
 	const workerControl = express(); workerControl.use(express.json());
 	workerControl.post('/internal/worker/prepare', (req, res) => {
 		prepared.push(req.body);
 		res.json({ workerSessionId: 'vod-session', sessionUrl: '/relay-media/v1/s/v1.fake/index.m3u8', duration: 120, audio: [], subtitles: [], quality: req.body.quality });
 	});
-	workerControl.post('/internal/worker/replace', (req, res) => {
-		replacements.push(req.body);
-		const reply = () => res.json({ workerSessionId: 'vod-session-2', sessionUrl: '/relay-media/v1/s/v1.fake/index.m3u8', duration: 120, audio: [], subtitles: [], quality: req.body.quality });
-		if (replaceBarrier) return replaceBarrier(reply);
-		return reply();
-	});
+	workerControl.post('/internal/worker/replace', (req, res) => res.json({ workerSessionId: 'vod-session-2', sessionUrl: '/relay-media/v1/s/v1.fake/index.m3u8', duration: 120, audio: [], subtitles: [], quality: req.body.quality }));
 	workerControl.post('/internal/worker/stop', (req, res) => res.json({ stopped: true }));
 	const control = workerControl.listen(0, '127.0.0.1'); await once(control, 'listening');
 	const registry = createWorkerRegistry(directory);
@@ -50,7 +43,7 @@ test('VOD relay initial and replacement requests echo the effective quality rung
 	t.after(() => { server.closeAllConnections?.(); server.close(); control.closeAllConnections?.(); control.close(); dispatcharr.closeAllConnections?.(); dispatcharr.close(); });
 	front.use((await import('../server.mjs')).app);
 	const base = 'http://127.0.0.1:' + server.address().port;
-	const post = (route, body, token) => fetch(base + route, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: base, ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) });
+	const post = (route, body) => fetch(base + route, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: base }, body: JSON.stringify(body) });
 	const initial = await post('/api/play', { id: 'dispatch-movie-1', relayMedia: true, quality: 0, position: 0 });
 	assert.equal(initial.status, 200, await initial.clone().text());
 	const first = await initial.json();
@@ -63,41 +56,4 @@ test('VOD relay initial and replacement requests echo the effective quality rung
 	}
 	const preserved = await post('/api/play', { id: 'dispatch-movie-1', relayMedia: true, replaceSession: first.session, position: 20 });
 	assert.equal((await preserved.json()).quality, 2000000, 'VOD absent replacement preserves the current ceiling');
-
-	await t.test('replay reuses a relay replacement until another replacement advances the same session', async () => {
-		const enrollment = await post('/api/apps/enroll', { name: 'Fixture phone' });
-		const { token } = await enrollment.json();
-		assert.ok(token);
-		const body = { id: 'dispatch-movie-1', relayMedia: true, playAttemptId: randomUUID() };
-		const initial = await post('/api/play', body, token);
-		assert.equal(initial.status, 200);
-		const { session } = await initial.json();
-		const attempt = { ...body, replaceSession: session, position: 30, playAttemptId: randomUUID() };
-		const initialCount = replacements.length;
-		const [first, repeat] = await Promise.all([post('/api/play', attempt, token), post('/api/play', attempt, token)]);
-		assert.equal(first.status, 200);
-		assert.equal(repeat.status, 200);
-		assert.deepEqual(await first.json(), await repeat.json());
-		assert.equal(replacements.length, initialCount + 1);
-		const { promise: replacing, resolve: entered } = Promise.withResolvers();
-		replaceBarrier = entered;
-		const next = post('/api/play', { ...attempt, position: 50, playAttemptId: undefined }, token);
-		const finishReplacement = await replacing;
-		try {
-			const inProgress = await post('/api/play', attempt, token);
-			assert.equal(inProgress.status, 409);
-			assert.equal((await inProgress.json()).code, 'PLAY_ATTEMPT_EXPIRED');
-		} finally {
-			replaceBarrier = null;
-			finishReplacement();
-		}
-		const advanced = await next;
-		assert.equal(advanced.status, 200);
-		assert.equal((await advanced.json()).session, session);
-		const stale = await post('/api/play', attempt, token);
-		assert.equal(stale.status, 409);
-		assert.equal((await stale.json()).code, 'PLAY_ATTEMPT_EXPIRED');
-		assert.equal(replacements.length, initialCount + 2);
-		assert.equal((await post(`/api/sessions/${session}`, { action: 'stop' }, token)).status, 204);
-	});
 });

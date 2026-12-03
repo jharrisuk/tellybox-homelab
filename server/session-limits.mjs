@@ -3,7 +3,7 @@
 // preparation. Downloads and exempt viewers never reserve a screen.
 export const SESSION_LIMIT='SESSION_LIMIT';
 const fail=message=>Object.assign(Error(message),{status:429,code:SESSION_LIMIT});
-export function createSessionLimits({accountLimits,clock=Date.now,exists=()=>true,idleMs=90000,preparedMs=45000,pendingMs=60000,pendingHoldMs=10*60000}={}){
+export function createSessionLimits({accountLimits,clock=Date.now,exists=()=>true,idleMs=90000,preparedMs=45000,pendingMs=60000}={}){
 	const bySession=new Map(),byAccount=new Map();
 	const exempt=(viewer,admin)=>Boolean(admin||viewer?.local||viewer?.home);
 	const limitFor=key=>accountLimits.maxSessions(key);
@@ -35,7 +35,7 @@ export function createSessionLimits({accountLimits,clock=Date.now,exists=()=>tru
 		if(prior)detach(id);
 		const now=clock(),limit=limitFor(key);
 		if(limit>0&&active(key)>=limit)throw fail(message(limit));
-		const entry={id,key,viewer,at:now,since:now,media:0,heartbeat:0,started:false,pending:Boolean(pending),admin:Boolean(admin)};
+		const entry={id,key,viewer,at:now,media:0,heartbeat:0,started:false,pending:Boolean(pending),admin:Boolean(admin)};
 		bySession.set(id,entry);
 		if(!byAccount.has(key))byAccount.set(key,new Set());
 		byAccount.get(key).add(id);
@@ -47,29 +47,6 @@ export function createSessionLimits({accountLimits,clock=Date.now,exists=()=>tru
 	function commit(id){
 		const entry=bySession.get(id);if(!entry)return false;
 		entry.pending=false;entry.at=clock();
-		return true;
-	}
-	// A live preparation may legitimately outlive the pending TTL (tail probes,
-	// subtitle lookup, relay prepare). Refresh keeps a slow-but-live preparation
-	// counted. The total hold is capped so a hung preparation still expires.
-	function refresh(id){
-		const entry=bySession.get(id);
-		if(!entry||!entry.pending)return false;
-		if(clock()-entry.since>=pendingHoldMs)return false;
-		entry.at=clock();
-		return true;
-	}
-	// Publishing is only allowed while a reservation is held. A reservation can
-	// expire during preparation, so re-acquire atomically here; a full account
-	// throws the existing busy error and the caller can revoke what it prepared.
-	async function hold(id,viewer,{admin=false,download=false,onRefuse}={}){
-		let entry;
-		try{entry=acquire(id,viewer,{admin,download});}
-		catch(error){
-			if(typeof onRefuse==='function'){try{await onRefuse(error);}catch{}}
-			throw error;
-		}
-		if(entry){entry.pending=false;entry.at=clock();}
 		return true;
 	}
 	// Re-resolve linked accounts on every heartbeat and media request. A move to a
@@ -104,5 +81,5 @@ export function createSessionLimits({accountLimits,clock=Date.now,exists=()=>tru
 			if(now-Math.max(entry.at,entry.media,entry.heartbeat)>=idleMs)release(id);
 		}
 	}
-	return {acquire,commit,refresh,hold,release,touch,count,tick,active,media,heartbeat,snapshot:()=>[...bySession.values()].map(entry=>({...entry}))};
+	return {acquire,commit,release,touch,count,tick,active,media,heartbeat,snapshot:()=>[...bySession.values()].map(entry=>({...entry}))};
 }

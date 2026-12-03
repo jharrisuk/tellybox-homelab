@@ -95,59 +95,24 @@ async function restoreHandoff(saved){
 		}
 	}catch{}
 }
-// One error surface for the page. A failed section renders nothing of its own;
-// a single message and one Try again reload the visible sections once.
-const searchTransportMessage = 'Couldn’t reach your Tellybox. Check your connection and try again.';
-function showPageError(message, retry) {
-	let host = $('#searchError');
-	if (!host) {
-		host = element('p', undefined, 'status search-error');
-		host.id = 'searchError';
-		host.setAttribute('role', 'alert');
-		$('#searchHint').after(host);
-	}
-	host.hidden = false;
-	host.replaceChildren(document.createTextNode((message || 'Search is unavailable just now.') + ' '));
-	const button = element('button', 'Try again', 'button secondary');
-	button.type = 'button';
-	button.onclick = () => { host.hidden = true; retry(); };
-	host.append(button);
-}
-function clearPageError() { const host = $('#searchError'); if (host) host.hidden = true; }
 async function section(scope,offset=0,token=generation) {
 	if(scope==='available')availableOffset=offset;
 	const host=$('#'+(scope+'Section')),status=host.querySelector('.status'),grid=host.querySelector('.discover-grid'),more=host.querySelector('button');
 	status.replaceChildren();status.textContent='Searching…';more.hidden=true;
 	try {
 		const params=new URLSearchParams({q:query,type,scope,[scope!=='more'?'start':'page']:String(scope!=='more'?offset:offset||1)});
-		let response;
-		try { response=await fetch('/api/search?'+params); }
-		catch(error) {
-			// A viewer never sees "TypeError: Failed to fetch".
-			const failure=new Error(searchTransportMessage);
-			failure.code='TRANSPORT';
-			throw failure;
-		}
+		const response=await fetch('/api/search?'+params);
 		if(response.status===401){location.assign('/login');return;}
-		if(!response.ok){const data=await response.json().catch(()=>({}));throw Error(data.error||'Search is unavailable.');}
-		if(token!==generation)return;
-		const data=await response.json();
+		const data=await response.json();if(!response.ok)throw Error(data.error||'Search is unavailable.');if(token!==generation)return;
 		grid.append(...data.items.map(item=>resultCard(item,scope==='more')));
 		if (scope==='channels') host.hidden = !grid.childElementCount && !data.notice;
 		status.textContent=data.notice||(grid.childElementCount?'':scope==='available'?'Not in the collection yet. Choose a title below to add it.':scope==='more'?'No other matching titles. Try another name or spelling.':'No matching '+scope+'.');
 		const next=scope!=='more'?offset+60:data.page+1,hasMore=scope!=='more'?next<data.total:next<=data.pages;
 		more.hidden=!hasMore;more.onclick=()=>section(scope,next,token);
-	}catch(error){
-		if(token!==generation)return;
-		// The failed section clears itself; the page-level error is the only
-		// message and the only Try again, however many sections failed.
-		status.replaceChildren();grid.replaceChildren();more.hidden=true;host.hidden=true;
-		showPageError(error.message,()=>search());
-	}
+	}catch(error){if(token!==generation)return;status.textContent=error.message+' ';const retry=element('button','Try again','button quiet');retry.onclick=()=>section(scope,offset,token);status.append(retry);}
 }
 function search() {
 	query=$('#query').value.trim();const token=++generation;
-	clearPageError();
 	history.replaceState(null,'','/search?'+new URLSearchParams({q:query,type}));
 	$('#searchHint').hidden=Boolean(query);
 	for(const button of document.querySelectorAll('#searchTypes button')){button.classList.toggle('active',button.dataset.type===type);button.setAttribute('aria-pressed',String(button.dataset.type===type));}

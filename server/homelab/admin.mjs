@@ -20,23 +20,9 @@ import { createQbittorrentSettings } from './qbittorrent-settings.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && timingSafeEqual(Buffer.from(hash(a)), Buffer.from(hash(b)));
-/** Drop entries whose expiry (a timestamp, or a bucket's `until`) has passed. */
-export function pruneExpired(store, now) {
-	let removed = 0;
-	for (const [key, value] of store) {
-		const expiry = typeof value === 'number' ? value : value?.until;
-		if (!(expiry > now)) { store.delete(key); removed++; }
-	}
-	return removed;
-}
 export function createSetup({ directory, apply = async () => {}, status = () => ({}), fetcher = fetch, clock = Date.now, allowedHosts = '', streams = null }) {
 	const hostAllowed=setupHosts(allowedHosts);
 	const app = express(), store = configStore(directory), sessions = new Map(), attempts = new Map(), relay = relayManager(directory);
-	// Expired login buckets used to survive until that same address signed in again,
-	// so one entry per source address was kept forever. Sweep them on the same clock
-	// as sessions, at most once a minute, and always after a successful sign-in.
-	const sweep = now => { pruneExpired(sessions, now); pruneExpired(attempts, now); };
-	let sweptAt = 0;
 	const dispatcharrStatus = createDispatcharrStatus({ store, directory, fetcher, clock });
 	// The media process writes activity to <HOMELAB_DATA>/access/activity.json,
 	// the same file the Activity page reads. The setup process only reads it,
@@ -84,9 +70,7 @@ export function createSetup({ directory, apply = async () => {}, status = () => 
 	app.get('/server-version.js', (req, res) => res.sendFile(fileURLToPath(new URL('../public/server-version.js', import.meta.url))));
 	app.get('/api/setup/status', (req, res) => res.json({ claimed: Boolean(owner) }));
 	app.post('/api/setup/login', (req, res) => {
-		const ip = req.socket.remoteAddress, now = clock();
-		if (now - sweptAt > 60000) { sweep(now); sweptAt = now; }
-		const old = attempts.get(ip);
+		const ip = req.socket.remoteAddress, now = clock(), old = attempts.get(ip);
 		const bucket = old && old.until > now ? old : { count: 0, until: now + 900000 };
 		attempts.set(ip, bucket);
 		if (++bucket.count > 8) return res.status(429).json({ error: 'Too many attempts. Wait 15 minutes.' });
@@ -100,7 +84,7 @@ export function createSetup({ directory, apply = async () => {}, status = () => 
 			atomicJson(bootstrapFile, { consumed: true });
 		} else if (!equal(scryptSync(password, owner.salt, 64).toString('hex'), owner.password)) return res.status(401).json({ error: 'Check your password.' });
 		attempts.delete(ip);
-		sweep(now);
+		for (const [key, exp] of sessions) if (exp <= now) sessions.delete(key);
 		if (sessions.size >= 32) sessions.delete(sessions.keys().next().value);
 		const token = randomBytes(32).toString('hex'); sessions.set(hash(token), now + 3600000);
 		res.cookie('tellybox_setup', token, { httpOnly: true, sameSite: 'strict', path: '/', maxAge: 3600000 });
@@ -316,14 +300,8 @@ export function createSetup({ directory, apply = async () => {}, status = () => 
 				}
 			} catch {}
 			const block = relayMediaCaddyBlock({ mediaPort: body.mediaPort || 18086, localOrigin: config.network.localOrigin, localOrigins });
-			// The relay block must land in the public site, not the first `handle {`
-			// in a multi-site Caddyfile. A non-hostname origin falls back to the
-			// no-site path, which the script warns about.
-			let publicHost = '';
-			try { publicHost = new URL(config.network.publicOrigin).hostname; } catch {}
-			const site = /^[A-Za-z0-9.*_-]+$/.test(publicHost) ? publicHost : '';
 			return res.json({ caddy: block,
-				caddyScript: scopedCaddyScript({ mediaPort: body.mediaPort || 18086, block, site }),
+				caddyScript: scopedCaddyScript({ mediaPort: body.mediaPort || 18086, block }),
 				mainControlScript: mainWorkerControlScript({ mainPort: 8083 }),
 				controlActivationScript: workerActivationScript({ controlPort: body.controlPort || 18087 }),
 				...workerDeployment({ worker: { ...body, mainControlKeyFile: '/data/main-control-public.pem' },

@@ -123,11 +123,8 @@ async function rewriteRoute(route, item, kind, { cdn, local, resolvers, authoriz
 	match = CHANNEL_ART.exec(route);
 	if (match) {
 		const id = match[1];
-		// Local viewers keep the same-origin route and must never wait on a
-		// provider logo lookup. This await used to run before the local check,
-		// adding a serial Dispatcharr round-trip to every local Home response.
-		if (local) return route;
 		const version = queryValue(match[2], 'v') || await resolvers.channelLogo?.(id);
+		if (local) return route;
 		const signed = maySign && version ? cdn?.channelUrl({ id, logoId: version }) : null;
 		return signed?.url || route;
 	}

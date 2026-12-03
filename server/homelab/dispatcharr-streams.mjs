@@ -1,6 +1,6 @@
 import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { readDispatcharrStatus, DISPATCHARR_BODY_LIMIT } from './dispatcharr-status.mjs';
+import { readDispatcharrStatus } from './dispatcharr-status.mjs';
 
 // Read-only, sanitized upstream stream monitor for the Activity page.
 //
@@ -10,9 +10,7 @@ import { readDispatcharrStatus, DISPATCHARR_BODY_LIMIT } from './dispatcharr-sta
 // unknown separate from zero. It never starts playback or mutates Dispatcharr.
 export const STREAMS_CACHE_MS = 15000;
 export const STREAMS_TIMEOUT_MS = 10000;
-// The same document and the same bound as the status card: one shared limit
-// means Activity and status never disagree about what is "too large".
-export const STREAMS_BODY_LIMIT = DISPATCHARR_BODY_LIMIT;
+export const STREAMS_BODY_LIMIT = 256 * 1024;
 export const STREAMS_ROW_LIMIT = 100;
 export const STREAMS_CLIENT_LIMIT = 10;
 // The saved channel snapshot has no provider field of its own, so the stream

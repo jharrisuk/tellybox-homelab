@@ -321,7 +321,6 @@ export function createActivity(directory, metrics = {}) {
 				downloads: currentDownloads.length,
 				plays: day.filter(entry => entry.type === 'playback' && entry.purpose !== 'download').length,
 				failed: day.filter(entry => ['login_failed', 'login_throttled'].includes(entry.type)).length,
-				playFailed: day.filter(entry => entry.type === 'play_failed').length,
 				remoteIps: new Set(day.filter(entry => !entry.local && ['login_success', 'playback'].includes(entry.type)).map(entry => entry.ip)).size
 			} };
 	}
@@ -367,7 +366,6 @@ export function createActivity(directory, metrics = {}) {
 				downloads: safeNumber(current.stats?.downloads),
 				plays: safeNumber(current.stats?.plays),
 				failed: safeNumber(current.stats?.failed),
-				playFailed: safeNumber(current.stats?.playFailed),
 				remoteIps: safeNumber(current.stats?.remoteIps)
 			},
 			bandwidth,

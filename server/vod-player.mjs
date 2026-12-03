@@ -10,7 +10,6 @@ import path from 'node:path';
 import os from 'node:os';
 import {Readable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
-import {vodSourceKey} from './vod-library.mjs';
 
 const fail=message=>Object.assign(Error(message),{status:502});
 const compatibilityRequired=()=>Object.assign(Error('This title needs compatibility playback.'),{status:409,code:'VOD_COMPATIBILITY_REQUIRED'});
@@ -21,14 +20,6 @@ const encoderExit=message=>Object.assign(Error(message),{status:502,code:'VOD_EN
 const textCodecs=new Set(['subrip','srt','ass','ssa','webvtt','mov_text','text']);
 const imageCodecs=new Set(['hdmv_pgs_subtitle','dvd_subtitle','dvb_subtitle']);
 const VOD_PRESETS=new Set(['veryfast','superfast','ultrafast']);
-// The single title-length ceiling. A provider header is untrusted input, so
-// every duration is checked against this before it can size an array or a
-// playlist - never afterwards.
-const maxVodDuration=86400;
-// At most one copy segment per second of that ceiling: a proven copy grid is
-// never finer than 1 s (vodCopySegmentSeconds' default minimum), so no honest
-// plan can exceed this many segments. Guards Array.from({length}) callers.
-const maxVodSegments=86400;
 
 // Stable, user-safe encoder failure categories. Only recognisable terminal
 // causes are mapped here; anything else stays `unknown` instead of asserting a
@@ -392,40 +383,27 @@ export function vodCopyPlan(samples,firstKeyframe=0) {
 export function vodCopyTailPlan({segments,step,sourceVideoEnd,sourceAudioEnd}={}) {
 	const size=Number(step);
 	if(!(size>0)||!Array.isArray(segments)||!segments.length)return null;
-	// Every length below is derived from a probe, so bound it before sizing an
-	// array from it. An absurd step or segment count is a failed proof, not a
-	// bigger allocation.
-	if(segments.length>maxVodSegments)return null;
 	const list=segments.map(entry=>{
 		const duration=Number(entry?.duration);
 		return {duration,...(entry?.firstPts!==undefined?{firstPts:Number(entry.firstPts)}:{})};
 	});
-	if(list.some(entry=>!(entry.duration>0)||entry.duration>maxVodDuration))return null;
+	if(list.some(entry=>!(entry.duration>0)||entry.duration>86400))return null;
 	// Every segment except the final tail is a normal keyframe split.
 	for(let i=0;i<list.length-1;i++)if(Math.abs(list[i].duration-size)>0.25)return null;
 	const firstPts=list[0].firstPts;
 	if(!Number.isFinite(firstPts))return null;
 	const first=Math.round(firstPts/size);
-	// The first PTS is a title position, so it inherits the same 24 h ceiling
-	// as the manifest. Checked before the durations array is sized: a huge or
-	// non-finite PTS must never reach Array.from({length}).
-	if(!Number.isSafeInteger(first)||first<0||first>=maxVodSegments)return null;
-	if(Math.abs(firstPts-first*size)>Math.max(0.5,size*0.25))return null;
+	if(first<0||Math.abs(firstPts-first*size)>Math.max(0.5,size*0.25))return null;
 	const lastIndex=first+list.length-1;
-	if(lastIndex>=maxVodSegments)return null;
 	const declaredEnd=lastIndex*size+list[list.length-1].duration;
-	if(!Number.isFinite(declaredEnd)||declaredEnd>maxVodDuration+Math.max(1,size))return null;
 	// The emitted final segment must carry the real last video (and, when the
 	// source has selected audio, audio) packets. A truncated tail is not
-	// accepted as a successful finish. Missing proof is failure: a non-finite
-	// source end must never make the comparison silently succeed.
-	const sourceVideo=Number(sourceVideoEnd);
-	if(!Number.isFinite(sourceVideo)||sourceVideo<=0||sourceVideo>maxVodDuration)return null;
+	// accepted as a successful finish.
 	const videoEnd=Number(segments[segments.length-1]?.videoEnd);
-	if(!Number.isFinite(videoEnd)||videoEnd<sourceVideo-0.75)return null;
+	if(!Number.isFinite(videoEnd)||videoEnd<Number(sourceVideoEnd)-0.75)return null;
 	const audioEnd=Number(segments[segments.length-1]?.audioEnd);
 	const sourceAudio=Number(sourceAudioEnd);
-	if(Number.isFinite(sourceAudio)&&sourceAudio>0&&sourceAudio<=maxVodDuration&&(!Number.isFinite(audioEnd)||audioEnd<sourceAudio-0.75))return null;
+	if(Number.isFinite(sourceAudio)&&sourceAudio>0&&(!Number.isFinite(audioEnd)||audioEnd<sourceAudio-0.75))return null;
 	const durations=Array.from({length:lastIndex+1},()=>size);
 	for(let i=0;i<list.length;i++)durations[first+i]=list[i].duration;
 	return {total:lastIndex+1,first,lastIndex,tailSeconds:list[list.length-1].duration,end:declaredEnd,durations};
@@ -464,64 +442,6 @@ export function vodOverrunSegment(entries,{windowStart,windowEnd,startedAt}) {
 		if(mtimeMs>=startedAt&&index>overrun)overrun=index;
 	}
 	return overrun;
-}
-// Current-encoder overrun guard. Every await is a window in which a seek can
-// replace the producer, so ownership is re-checked afterwards; a lost race
-// returns without touching any state. The invariant it protects: job.child is
-// non-null exactly while a live current-generation ffmpeg owns job.directory,
-// and no replacement may spawn before the old child's close is observed.
-// A genuine overrun is stopped through the caller's `kill` (the player's
-// killEncoder), which nulls the child and awaits its close inside the
-// generation boundary - never by detaching it inline. Exported with an
-// injectable io seam for deterministic race tests.
-export async function vodOverrunGuard(job,io,{kill}={}) {
-	if(!job||job.stopped||job.windowEnd<0||!job.directory)return false;
-	if(job.copyMode&&!job.shiftReady)return false;
-	if(job.overrunChecking)return false;
-	const child=job.child;
-	if(!child||child.exitCode!==null)return false;
-	const generation=job.generation,windowStart=job.windowStart,windowEnd=job.windowEnd,startedAt=job.encoderStartedAt;
-	// The child, the generation and the window are one ownership record. If any
-	// of them changed, this scan belongs to a dead producer.
-	const owned=()=>!job.stopped&&job.child===child&&child.__vodGeneration===generation;
-	if(!owned())return false;
-	job.overrunChecking=true;
-	try {
-		// Ignore stale files from an earlier seek: only a segment written after
-		// this encoder started proves that -t is being ignored.
-		const entries=[],shift=job.copyMode?Number(job.fileShift)||0:0;
-		try {
-			for(const name of await io.readdir(job.directory)) {
-				if(!owned())return false;
-				const match=/^segment(\d{9})\.ts$/.exec(name);if(!match)continue;
-				const index=Number(match[1])-shift;if(index<0)continue;
-				let info;
-				try{info=await io.stat(path.join(job.directory,name));}catch{continue;}
-				if(!owned())return false;
-				entries.push({index,mtimeMs:info.mtimeMs});
-			}
-		}catch{if(!owned())return false;}
-		if(!owned())return false;
-		const overrun=vodOverrunSegment(entries,{windowStart,windowEnd,startedAt});
-		if(!overrun)return false;
-		// Still the same live producer after the scan: stop it and wait for its
-		// close before this call resolves, so a following encode() cannot spawn a
-		// second writer into the same directory.
-		if(!owned())return false;
-		console.error(JSON.stringify({event:'vod_encoder_overrun',produced:overrun,windowEnd}));
-		// The identity travels with the kill so a delayed caller can never stop a
-		// producer that a newer generation already published.
-		if(typeof kill==='function')await kill({child,generation});
-		else {
-			// No injected killer: still confirm death here rather than detaching a
-			// live child that a replacement could start beside.
-			job.child=null;job.start=-1;
-			if(child.exitCode===null&&child.signalCode===null)await new Promise(resolve=>{child.once('close',resolve);child.kill('SIGTERM');});
-		}
-		return true;
-	} finally {
-		job.overrunChecking=false;
-	}
 }
 // Per-encoder-generation progress. Prune intentionally removes early segments
 // of the current window, which must never rewind produced. Only a file written
@@ -632,48 +552,6 @@ export async function vodPrune(job,io,cacheBytes) {
 			}else keptCaptions.push(entry);
 		}
 		job.captionFiles=keptCaptions;
-		// One shared byte budget for segments, native caption windows and
-		// burned-caption .ass assets. Under budget nothing changes; over budget
-		// the oldest completed caption windows are evicted with their files (and
-		// their cached window promises) until the job fits again. The live
-		// encoder's burned captions and the native window covering the requested
-		// segment are in use and are never evicted.
-		let used=bytes;
-		const captionSizes=new Map();
-		for(const entry of job.captionFiles) {
-			if(job.stopped||job.generation!==gen)return;
-			let size=0;try{size=(await io.stat(path.join(job.directory,entry.file))).size;}catch{}
-			captionSizes.set(entry,size);used+=size;
-		}
-		const assets=(job.captionAssets||[]).slice().sort((a,b)=>a.offset-b.offset);
-		for(const asset of assets)used+=Number(asset.size)||0;
-		if(used>cacheBytes) {
-			const live=job.child&&job.child.exitCode===null&&job.child.signalCode===null;
-			const activeOffset=live?job.start*(Number(job.segmentSeconds)||4):-1;
-			for(const asset of assets) {
-				if(used<=cacheBytes)break;
-				if(job.stopped||job.generation!==gen)return;
-				if(asset.offset===activeOffset)continue;
-				const file=path.join(job.directory,asset.file);
-				let info=null;try{info=await io.stat(file);}catch{}
-				// A rewritten file belongs to a newer window: keep it and account
-				// its current size instead of deleting a reused filename.
-				if(info&&info.mtimeMs!==asset.mtimeMs){used+=info.size-(Number(asset.size)||0);asset.size=info.size;asset.mtimeMs=info.mtimeMs;continue;}
-				try{await io.rm(file,{force:true});}catch{}
-				used-=Number(asset.size)||0;
-				job.captionAssets=(job.captionAssets||[]).filter(entry=>entry!==asset);
-				job.captionWindows?.delete(asset.offset);
-			}
-			const ordered=job.captionFiles.slice().sort((a,b)=>a.startSegment-b.startSegment);
-			for(const entry of ordered) {
-				if(used<=cacheBytes)break;
-				if(job.stopped||job.generation!==gen)return;
-				if(entry.endSegment>=requested)continue;
-				try{await io.rm(path.join(job.directory,entry.file),{force:true});}catch{}
-				used-=captionSizes.get(entry)||0;
-				job.captionFiles=job.captionFiles.filter(item=>item!==entry);
-			}
-		}
 	}finally{job.pruning=false;}
 }
 // Copy tail cleanup. The caller must run this inside the job IO gate and pass
@@ -731,20 +609,11 @@ export function vodVideoFilter({offset,subtitle,url}) {
 	const input=subtitle.file?(subtitle.localName||'captions.srt'):url.replaceAll(':','\\:');
 	return ['-vf',base+`,subtitles=filename='${input}'${subtitle.file?'':':si='+subtitle.ordinal}:force_style='FontName=DejaVu Sans,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H90000000,BorderStyle=1,Outline=1.5,Shadow=0.5,MarginV=18'`];
 }
-// One duration gate for the whole player: the stream probe, the manifest and
-// every duration-derived allocation. A provider header is untrusted, so the
-// value must be sane before anything is sized from it. The message is the
-// established user-facing refusal.
-export function vodUsableDuration(value) {
-	const duration=Number(value);
-	if(!Number.isFinite(duration)||duration<=0||duration>maxVodDuration)throw fail('This title has no usable duration.');
-	return duration;
-}
 export function vodManifest(duration,segmentSeconds=4,durations) {
 	// Copy mode passes real per-segment durations from the authoritative tail
 	// plan. Transcode keeps the established duration-derived grid.
-	const list=Array.isArray(durations)&&durations.length&&durations.every(value=>Number.isFinite(value)&&value>0&&value<=maxVodDuration)?durations:null;
-	if(!list)vodUsableDuration(duration);
+	const list=Array.isArray(durations)&&durations.length&&durations.every(value=>Number.isFinite(value)&&value>0&&value<=86400)?durations:null;
+	if(!list&&(!Number.isFinite(duration)||duration<=0||duration>86400))throw fail('This title has no usable duration.');
 	const step=Number(segmentSeconds)>0?Number(segmentSeconds):4;
 	const target=Math.max(1,Math.ceil(list?Math.max(...list):step));
 	const lines=['#EXTM3U','#EXT-X-VERSION:3','#EXT-X-TARGETDURATION:'+target,'#EXT-X-MEDIA-SEQUENCE:0','#EXT-X-PLAYLIST-TYPE:VOD'];
@@ -797,16 +666,11 @@ function segmentStartTime(file) {
 // Last real packet timestamp for a stream selection, read from `start` to EOF.
 // Used to prove that the emitted tail carries the source's final packets rather
 // than ending at an earlier segment boundary.
-// The interval is explicitly bounded rather than open-ended: `start%` makes
-// ffprobe 9 exit 0 with no packets in a few percent of runs (observed against a
-// local range server), which would turn a healthy source into "no proof" and
-// drop copy to transcode. `start%+maxVodDuration` is the same read for any title
-// inside the 24 h ceiling and is reliable.
 function packetEnd(url,container,{start=0,selection='v:0',timeout=20000}={}) {
 	return new Promise(resolve=>{
 		let done=false,output='';
 		const child=spawn('ffprobe',['-v','error','-protocol_whitelist','http,tcp','-f',container,
-			'-select_streams',selection,'-show_entries','packet=pts_time','-read_intervals',`${start}%+${maxVodDuration}`,'-of','csv=p=0',url],{stdio:['ignore','pipe','ignore']});
+			'-select_streams',selection,'-show_entries','packet=pts_time','-read_intervals',`${start}%`,'-of','csv=p=0',url],{stdio:['ignore','pipe','ignore']});
 		const finish=value=>{if(done)return;done=true;clearTimeout(timer);resolve(value);};
 		const timer=setTimeout(()=>{child.kill('SIGKILL');finish(NaN);},timeout).unref();
 		child.stdout.on('data',chunk=>{if(output.length<262144)output+=chunk;});
@@ -817,7 +681,7 @@ function packetEnd(url,container,{start=0,selection='v:0',timeout=20000}={}) {
 		});
 	});
 }
-export function segmentEndTimes(file) {
+function segmentEndTimes(file) {
 	return new Promise(resolve=>{
 		let done=false,output='';
 		// CSV packets from both streams; stream_index tells video and audio apart.
@@ -839,67 +703,6 @@ export function segmentEndTimes(file) {
 			finish({videoEnd,audioEnd});
 		});
 	});
-}
-// Transcode final-segment end verification. The manifest advertises the
-// declared duration and ENDLIST, so the final served segment must actually
-// carry media up to that end; a nonempty file under the expected segment number
-// is not proof of a complete finish. The decoded media end is the later of the
-// final video and audio packet PTS (audio may legitimately outlast video by a
-// little, and a video-only check would fail closed on such sources). Reuses the
-// copy tail tolerance of 0.75 s. An unmeasurable end fails closed. Exported for
-// deterministic tests.
-export function vodTranscodeEndValid(ends,advertisedEnd,tolerance=0.75) {
-	const end=Number(advertisedEnd);
-	if(!Number.isFinite(end)||end<=0)return false;
-	const videoEnd=Number(ends?.videoEnd),audioEnd=Number(ends?.audioEnd);
-	// The later of the two streams is the media end. Audio legitimately outlasts
-	// video here (an established contract in this player), so a full-length audio
-	// track can stand in for a short video tail; the trade is deliberate - the
-	// alternative refuses healthy titles whose container outlasts the picture.
-	const mediaEnd=Math.max(Number.isFinite(videoEnd)?videoEnd:-Infinity,Number.isFinite(audioEnd)?audioEnd:-Infinity);
-	if(!Number.isFinite(mediaEnd))return false;
-	return mediaEnd>=end-tolerance;
-}
-// Bounded probe-output watch (shared job byte budget). Copy/tail probe files
-// live in the job directory alongside retained segments; when their combined
-// size runs past the remaining budget the probe is stopped instead of filling
-// the disk. Only the probe's own prefix is measured - never a re-scan of the
-// title. Returns a stop handle, or null when no finite budget/prefix is given
-// (behaviour unchanged). Exported for deterministic tests.
-export function watchProbeBytes(io,directory,prefix,budget,onExceed,{intervalMs=250}={}) {
-	if(!prefix||!Number.isFinite(budget))return null;
-	let fired=false;
-	const timer=setInterval(()=>{
-		void (async()=>{
-			if(fired)return;
-			let size=0;
-			try{
-				for(const name of await io.readdir(directory)) {
-					if(!name.startsWith(prefix))continue;
-					size+=(await io.stat(path.join(directory,name)).catch(()=>null))?.size||0;
-					if(size>budget){fired=true;clearInterval(timer);onExceed();return;}
-				}
-			}catch{}
-		})();
-	},intervalMs);
-	timer.unref?.();
-	return ()=>clearInterval(timer);
-}
-// Identity for the copy-plan cache. A plan is only valid for the exact source
-// it was probed from, so the key carries the whole identity: type, uuid or
-// recording id or local route, provider account, stream id, container and the
-// selected audio stream. Two recordings (which have neither a uuid nor a
-// route) or two providers for the same title must never share a GOP grid or
-// tail. An incomplete identity yields no key at all: the caller then neither
-// reads nor stores a cached plan and probes the source again.
-export function vodCopyPlanKey(source,container,chosen) {
-	const type=typeof source?.type==='string'?source.type.trim():'';
-	const address=source?.uuid??source?.id;
-	const named=address!==undefined&&address!==null&&String(address).trim()!=='';
-	const route=typeof source?.route==='string'?source.route.trim():'';
-	if(!type||(!named&&!route)||!container)return '';
-	const audio=chosen?`${chosen.index}:${chosen.codec_name}`:'none';
-	return [vodSourceKey(source),route?`route:${route}`:'',container,audio].join('|');
 }
 export function createVodPlayer({open,close=async()=>{},maxSessions=3,cacheBytes=defaultCacheBytes,deps={}}) {
 	// Test seam: deterministic race tests inject controlled filesystem barriers.
@@ -950,35 +753,22 @@ export function createVodPlayer({open,close=async()=>{},maxSessions=3,cacheBytes
 		if(jobs.size>=maxSessions)throw Object.assign(Error('All streamed-film playback slots are busy. Please stop another streamed title and try again.'),{status:503});
 		const token=randomBytes(24).toString('hex');source={...source,session:token};
 		const job={token,source,controllers:new Set(),subtitleChildren:new Set(),stopped:false,child:null,lastRead:Date.now(),start:-1,queue:Promise.resolve(),
-			windowStart:-1,windowEnd:-1,produced:-1,requested:-1,encoding:null,prefetching:false,pruning:false,outTimeUs:0,speed:'',encoderStartedAt:0,generation:0,captionFiles:[],fileShift:0,shiftReady:true,shiftReadyPromise:null,startingWindow:null,copyValidated:new Map(),copyFailure:false,killing:null,overrunChecking:false,
+			windowStart:-1,windowEnd:-1,produced:-1,requested:-1,encoding:null,prefetching:false,pruning:false,outTimeUs:0,speed:'',encoderStartedAt:0,generation:0,captionFiles:[],fileShift:0,shiftReady:true,shiftReadyPromise:null,startingWindow:null,copyValidated:new Map(),copyFailure:false,
 			// Bounded terminal diagnostics for the current encoder generation.
 			// Raw stderr is never exposed; complete lines are redacted once.
 			stderr:'',stderrRetention:null,exitCode:null,exitSignal:null,exitGeneration:0,lastFailure:null,...makeIoGate()};
 		jobs.set(token,job);
-		async function killEncoder(expected){
-			// Two callers can race here (a seek and the overrun monitor). Only one
-			// may own the kill: the second waits for the first's confirmed death,
-			// so a new encoder can never be spawned beside a dying writer.
-			while(job.killing)await job.killing.catch(()=>{});
-			const child=job.child;
-			if(!child)return;
-			// A delayed killer (an overrun scan that lost the producer while it was
-			// queued) must never take out the replacement generation's child.
-			if(expected&&(child!==expected.child||child.__vodGeneration!==expected.generation))return;
-			job.child=null;job.start=-1;
+		async function killEncoder(){
+			const child=job.child;job.child=null;job.start=-1;
 			// A child is dead when it exited normally OR died from a signal;
 			// only with both exitCode and signalCode null is it still alive.
-			if(child.exitCode!==null||child.signalCode!==null)return;
-			const death=(async()=>{
-				child.kill('SIGTERM');await Promise.race([new Promise(r=>child.once('close',r)),new Promise(r=>setTimeout(r,1000))]);
-				// Wait for the actual death too: the next generation's startedAt is the
-				// ownership boundary for segment files, so no old write may land after
-				// it. A signal-closed child (exitCode null, signalCode set) is already
-				// dead and must not be SIGKILLed or waited on again.
-				if(child.exitCode===null&&child.signalCode===null){child.kill('SIGKILL');await Promise.race([new Promise(r=>child.once('close',r)),new Promise(r=>setTimeout(r,2000))]);}
-			})();
-			job.killing=death;
-			try{await death;}finally{if(job.killing===death)job.killing=null;}
+			if(!child||child.exitCode!==null||child.signalCode!==null)return;
+			child.kill('SIGTERM');await Promise.race([new Promise(r=>child.once('close',r)),new Promise(r=>setTimeout(r,1000))]);
+			// Wait for the actual death too: the next generation's startedAt is the
+			// ownership boundary for segment files, so no old write may land after
+			// it. A signal-closed child (exitCode null, signalCode set) is already
+			// dead and must not be SIGKILLed or waited on again.
+			if(child.exitCode===null&&child.signalCode===null){child.kill('SIGKILL');await Promise.race([new Promise(r=>child.once('close',r)),new Promise(r=>setTimeout(r,2000))]);}
 		}
 		async function stop(){
 			if(job.stopped)return;
@@ -1005,10 +795,7 @@ export function createVodPlayer({open,close=async()=>{},maxSessions=3,cacheBytes
 				child.stdout.on('data',chunk=>{if(output.length<200000)output+=chunk;});child.on('error',reject);
 				child.on('close',()=>{clearTimeout(timer);try{resolve(JSON.parse(output));}catch{reject(fail('This streamed title could not be inspected. Please try again.'));}});
 			});
-			// The duration gates every allocation below (job.total, the segment
-			// duration list and the manifest), so an unusable provider header is
-			// refused here - before anything is sized from it.
-			const duration=vodUsableDuration(info.format?.duration),audio=(info.streams||[]).filter(s=>s.codec_type==='audio');
+			const duration=Number(info.format?.duration),audio=(info.streams||[]).filter(s=>s.codec_type==='audio');
 			const video=(info.streams||[]).find(s=>s.codec_type==='video');
 			const chosen=audio.find(s=>s.index===options.audioIndex)||audio.find(s=>/^en(g)?$/i.test(s.tags?.language||''))||audio[0];
 			const subtitleTracks=vodSubtitleTracks(info.streams);
@@ -1033,8 +820,8 @@ export function createVodPlayer({open,close=async()=>{},maxSessions=3,cacheBytes
 			let copyMode=false,segmentSeconds=4,copyStart=0,cachedTail=null,planKey='',firstKeyframeOffset=0;
 			if(wantsCopy) {
 				let plan=options.copyPlan,firstKeyframes=[];
-				planKey=vodCopyPlanKey(source,container,chosen);
-				const cached=planKey?copyPlans.get(planKey):undefined;
+				planKey=(source.uuid?'uuid:'+source.uuid:'route:'+source.route)+'|'+container+'|'+(chosen?chosen.index+':'+chosen.codec_name+':'+chosen.channels:'none');
+				const cached=copyPlans.get(planKey);
 				if(cached&&Date.now()-cached.time<6*3600000&&cached.container===container&&Math.abs(cached.duration-duration)<=2){
 					copyMode=true;segmentSeconds=cached.segmentSeconds;copyStart=cached.copyStart;
 					firstKeyframes=[cached.firstKeyframe];cachedTail=cached.tailPlan;
@@ -1094,7 +881,7 @@ export function createVodPlayer({open,close=async()=>{},maxSessions=3,cacheBytes
 					try{tailPlan=await copyTailPlan({step:segmentSeconds,copyStart,chosen,audioArgs,declaredDuration:duration,probeTimeout:source.type==='local'?120000:15000});}
 					catch(error){if(error.status)throw error;tailPlan=null;}
 					if(tailPlan&&planKey){
-						if(planKey)copyPlans.set(planKey,{time:Date.now(),segmentSeconds,copyStart,firstKeyframe:firstKeyframeOffset,tailPlan,container,duration});
+						copyPlans.set(planKey,{time:Date.now(),segmentSeconds,copyStart,firstKeyframe:firstKeyframeOffset,tailPlan,container,duration});
 						if(copyPlans.size>100)copyPlans.delete(copyPlans.keys().next().value);
 					}
 				}
@@ -1134,9 +921,6 @@ export function createVodPlayer({open,close=async()=>{},maxSessions=3,cacheBytes
 			// full-length film: extract a short caption window, then render that file.
 			const windowedSubtitle=subtitle&&!subtitle.file&&textCodecs.has(subtitle.codec_name);
 			const captionSeconds=32,captionWindows=new Map();
-			// Prune seam: completed burned-caption windows are evicted with their
-			// .ass files when the shared job byte budget is exceeded.
-			job.captionWindows=captionWindows;
 			function captionWindow(offset) {
 				if(captionWindows.has(offset))return captionWindows.get(offset);
 				const pending=(async()=>{
@@ -1165,10 +949,6 @@ export function createVodPlayer({open,close=async()=>{},maxSessions=3,cacheBytes
 					}finally{await rm(clip,{force:true});}
 					if(job.stopped)throw fail('Playback expired.');
 					await writeFile(path.join(job.directory,localName),data);
-					// Budget accounting: the completed .ass window stays on disk until
-					// the prune pass evicts it under the shared job byte budget.
-					const asset=await stat(path.join(job.directory,localName)).catch(()=>null);
-					(job.captionAssets||(job.captionAssets=[])).push({offset,file:localName,size:asset?.size||data.length,mtimeMs:asset?.mtimeMs||0});
 					return {...subtitle,file:true,localName};
 				})();
 				captionWindows.set(offset,pending);
@@ -1177,10 +957,26 @@ export function createVodPlayer({open,close=async()=>{},maxSessions=3,cacheBytes
 			}
 			async function prune(){if(job.pruning)return;await job.withIo(()=>vodPrune(job,io,cacheBytes));}
 			async function guardOverrun() {
-				// Ownership is re-checked after every await inside the guard, and a
-				// genuine overrun is stopped through killEncoder so the child is
-				// confirmed dead before any replacement can spawn.
-				await vodOverrunGuard(job,io,{kill:owned=>killEncoder(owned)});
+				if(job.stopped||job.windowEnd<0||!job.directory)return;
+				if(job.copyMode&&!job.shiftReady)return;
+				const child=job.child;
+				if(!child||child.exitCode!==null)return;
+				// Ignore stale files from an earlier seek: only a segment written
+				// after this encoder started proves that -t is being ignored.
+				const entries=[],shift=job.copyMode?Number(job.fileShift)||0:0;
+				try {
+					for(const name of await io.readdir(job.directory)) {
+						const match=/^segment(\d{9})\.ts$/.exec(name);if(!match)continue;
+						const index=Number(match[1])-shift;if(index<0)continue;
+						try{const info=await io.stat(path.join(job.directory,name));entries.push({index,mtimeMs:info.mtimeMs});}catch{}
+					}
+				}catch{}
+				const overrun=vodOverrunSegment(entries,{windowStart:job.windowStart,windowEnd:job.windowEnd,startedAt:job.encoderStartedAt});
+				if(!overrun)return;
+				job.child=null;job.start=-1;
+				console.error(JSON.stringify({event:'vod_encoder_overrun',produced:overrun,windowEnd:job.windowEnd}));
+				child.kill('SIGTERM');
+				setTimeout(()=>{if(child.exitCode===null)child.kill('SIGKILL');},1000).unref();
 			}
 			// Completed files, not wall-clock time, are the producer truth, and
 			// progress is monotonic within one encoder generation. Prune removes
@@ -1212,33 +1008,13 @@ export function createVodPlayer({open,close=async()=>{},maxSessions=3,cacheBytes
 					void runEncode(next).catch(()=>{});
 				}finally{job.prefetching=false;}
 			}
-			// Remaining shared job budget for probe output, counted once at probe
-			// start from the files already on disk (segments, native captions and
-			// burned-caption assets). The probe itself is then bounded by watchProbeBytes.
-			async function probeBudget() {
-				let used=0;
-				try{
-					for(const name of await io.readdir(job.directory)) {
-						if(!/^segment\d{9}\.ts$/.test(name)&&!/^captions-\d+(?:-\d+)?\.vtt$/.test(name)&&!/^embedded-\d+\.ass$/.test(name)&&name!=='captions.srt')continue;
-						used+=(await io.stat(path.join(job.directory,name)).catch(()=>null))?.size||0;
-					}
-				}catch{}
-				return Math.max(0,cacheBytes-used);
-			}
-			function runCopyProbe(args,timeout=30000,{budget=Infinity,prefix=''}={}) {
+			function runCopyProbe(args,timeout=30000) {
 				return new Promise(resolve=>{
-					let done=false,stopWatch=null;
+					let done=false;
 					const retention=createEncoderDiagnosticRetention({limit:4096});
 					const child=spawn('ffmpeg',args,{stdio:['ignore','ignore','pipe']});
-					const finish=value=>{if(done)return;done=true;clearTimeout(timer);if(stopWatch)stopWatch();resolve(value);};
+					const finish=value=>{if(done)return;done=true;clearTimeout(timer);resolve(value);};
 					const timer=setTimeout(()=>{child.kill('SIGKILL');finish(-1);},timeout).unref();
-					// Probe output shares the job byte budget: a probe that would run
-					// past the remaining budget is stopped (fail closed) instead of
-					// building a plan from unbounded output.
-					stopWatch=watchProbeBytes(io,job.directory,prefix,budget,()=>{
-						console.error(JSON.stringify({event:'vod_copy_probe_budget',prefix,budget}));
-						child.kill('SIGKILL');finish(-2);
-					});
 					child.stderr.on('data',chunk=>retention.push(chunk));
 					child.on('error',()=>finish(-1));
 					child.on('close',code=>{
@@ -1265,7 +1041,7 @@ export function createVodPlayer({open,close=async()=>{},maxSessions=3,cacheBytes
 						'-output_ts_offset',String(n*step),'-muxdelay','0','-muxpreload','0','-t',String(step*3),
 						'-f','hls','-hls_time',String(step),'-hls_list_size','0','-start_number','0','-hls_flags','temp_file',
 						'-hls_segment_filename',path.join(job.directory,`copy-probe-${id}%09d.ts`),playlist];
-					const code=await runCopyProbe(probeArgs,30000,{budget:await probeBudget(),prefix:`copy-probe-${id}`});
+					const code=await runCopyProbe(probeArgs);
 					if(code!==0)return null;
 					const probeSize=(await io.stat(firstFile).catch(()=>null))?.size||0;
 					const pts=await segmentStartTime(firstFile);
@@ -1309,14 +1085,9 @@ export function createVodPlayer({open,close=async()=>{},maxSessions=3,cacheBytes
 				// measured rather than silently seeing no packets.
 				const endScanStart=Math.min(scanStart,Math.max(0,Number(declaredDuration)-60));
 				try {
-					// The remux maps exactly one audio stream, so the tail proof
-					// must measure that stream. Measuring every audio track lets a
-					// truncated selected track hide behind an unselected one.
-					const selectedAudio=chosen?`a:${audio.indexOf(chosen)}`:'a';
-					const [sourceVideoEnd,sourceAudioEnd,allAudioEnd]=await Promise.all([
+					const [sourceVideoEnd,sourceAudioEnd]=await Promise.all([
 						packetEnd(job.url,container,{start:endScanStart,selection:'v:0'}),
-						packetEnd(job.url,container,{start:endScanStart,selection:selectedAudio}),
-						chosen&&audio.length>1?packetEnd(job.url,container,{start:endScanStart,selection:'a'}):Promise.resolve(NaN)
+						packetEnd(job.url,container,{start:endScanStart,selection:'a'})
 					]);
 					// A subtitle-only cue or an unselected stream can extend the
 					// container duration; that never creates video segments. A large
@@ -1324,7 +1095,7 @@ export function createVodPlayer({open,close=async()=>{},maxSessions=3,cacheBytes
 					// missing and must be surfaced, not served as a successful end.
 					const subtitleEnd=(info.streams||[]).filter(s=>s.codec_type==='subtitle')
 						.reduce((max,s)=>Math.max(max,Number(s.duration)||0),0);
-					const explained=Math.max(sourceVideoEnd||0,sourceAudioEnd||0,allAudioEnd||0,subtitleEnd);
+					const explained=Math.max(sourceVideoEnd||0,sourceAudioEnd||0,subtitleEnd);
 					if(declaredDuration-explained>Math.max(1.5,step*0.75)){
 						throw Object.assign(Error('This title ended unexpectedly. Please try again.'),{status:502});
 					}
@@ -1335,7 +1106,7 @@ export function createVodPlayer({open,close=async()=>{},maxSessions=3,cacheBytes
 						'-max_muxing_queue_size','2048','-f','hls','-hls_time',String(step),'-hls_list_size','0',
 						'-start_number',String(requested),'-hls_flags','temp_file',
 						'-hls_segment_filename',path.join(job.directory,`${prefix}%09d.ts`),playlist];
-					const code=await runCopyProbe(args,probeTimeout,{budget:await probeBudget(),prefix});
+					const code=await runCopyProbe(args,probeTimeout);
 					if(code!==0)return null;
 					const files=(await io.readdir(job.directory))
 						.map(name=>({name,index:Number(pattern.exec(name)?.[1])}))
@@ -1404,39 +1175,6 @@ export function createVodPlayer({open,close=async()=>{},maxSessions=3,cacheBytes
 				if(!copyDurationValid(index,duration,job.segmentSeconds)){await failCopy(index);return false;}
 				job.copyValidated.set(index,info.mtimeMs);
 				return job.copyMode;
-			}
-			// A transcode final segment is only a successful finish when its decoded
-			// media end reaches the advertised end. One bounded probe of the single
-			// final file, cached by mtime so normal playback pays for it exactly once
-			// per file version; a rewritten file is re-verified. Copy mode keeps its
-			// own authoritative tail plan and is not re-probed here.
-			const transcodeEndChecks=new Map();
-			async function validateTranscodeEnd(index,file) {
-				let info;
-				try{info=await io.stat(file);}catch{return false;}
-				const cached=transcodeEndChecks.get(index);
-				if(cached&&cached.mtimeMs===info.mtimeMs)return cached.ok;
-				const measure=deps.segmentEndTimes||segmentEndTimes;
-				const ends=await measure(file);
-				// `job.planEnd` is the declared container duration; the measurement
-				// is the last packet PTS of the emitted segment. A container may
-				// legitimately outlast its final packet by more than a second, so the
-				// allowance here matches the copy path's spirit (max(2 s, one segment))
-				// instead of 0.75 s - otherwise a healthy title 502s in its last
-				// seconds. A real truncation is still far outside this window.
-				const ok=vodTranscodeEndValid(ends,job.planEnd,Math.max(2,Number(job.segmentSeconds)||4));
-				transcodeEndChecks.set(index,{mtimeMs:info.mtimeMs,ok});
-				if(!ok){
-					job.lastFailure={category:'invalid_data',code:'VOD_END_TRUNCATED',
-						summary:'The final transcode segment ended before the advertised duration.',
-						userSummary:'This title ended unexpectedly. Please try again.',
-						generation:job.generation,produced:job.produced,requested:job.requested,
-						windowStart:job.windowStart,windowEnd:job.windowEnd,at:Date.now()};
-					console.error(JSON.stringify({event:'vod_transcode_end_truncated',segment:index,
-						videoEnd:Number.isFinite(Number(ends?.videoEnd))?Number(ends.videoEnd):null,
-						audioEnd:Number.isFinite(Number(ends?.audioEnd))?Number(ends.audioEnd):null,planEnd:job.planEnd}));
-				}
-				return ok;
 			}
 			async function encode(n) {
 				// A prefetch and a client request can target the same next window.
@@ -1631,10 +1369,6 @@ export function createVodPlayer({open,close=async()=>{},maxSessions=3,cacheBytes
 					if(bytes.length){
 						if(job.copyFailure)throw compatibilityRequired();
 						if(job.copyMode&&!(await validateCopySegment(n,fileFor(n))))throw compatibilityRequired();
-						// A nonempty final file is not proof of a complete finish: verify
-						// the decoded media end against the advertised end before serving.
-						if(!job.copyMode&&n===job.total-1&&!(await validateTranscodeEnd(n,fileFor(n))))
-							throw Object.assign(Error('This title ended unexpectedly. Please try again.'),{status:502,code:'VOD_END_TRUNCATED'});
 						void maybePrefetch();return bytes;
 					}
 					return null;

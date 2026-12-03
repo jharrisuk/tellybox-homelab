@@ -77,10 +77,4 @@ test('materialize, admin enrolment and the media process share one canonical rel
 	configForSave.services.dispatcharr = { ...checked.services.dispatcharr };
 	const saved = await request('config', configForSave);
 	assert.equal(saved.status, 200, await saved.clone().text());
-	// Now that the public address is saved, the scoped edit names that site. With no
-	// site it would insert the relay block into the first `handle {` of a multi-site file.
-	const scoped = await (await request('relay-media/deployment', { tailscaleIp: '100.100.10.20', mediaPort: 18086, controlPort: 18087,
-		mainHeartbeatUrl: 'http://100.100.10.21:8083/internal/worker/heartbeat', upstreamUrl: 'http://host.containers.internal:9192' })).json();
-	assert.match(scoped.caddyScript, /site="\$\{2:-watch\.example\.test\}"/);
-	assert.match(scoped.caddyScript, /caddy validate --config "\$next" --adapter caddyfile/);
 });

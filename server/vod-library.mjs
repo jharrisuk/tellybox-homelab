@@ -72,10 +72,7 @@ export async function loadVodSourceCandidates(raw, providerRecords) {
 }
 const VOD_FAILOVER_CATEGORIES=new Set(['input_open','http_status','timeout','invalid_data','unsupported_codec','decoder_error','conversion_failed']);
 const VOD_FAILOVER_CODES=new Set(['VOD_PRODUCER_STALL']);
-const VOD_NO_FAILOVER_CODES=new Set(['VOD_COMPATIBILITY_REQUIRED','RELAY_CLIENT_UNSUPPORTED','VOD_CLIENT_UNSUPPORTED','VOD_USER_CANCELLED','ABORT_ERR',
-	// A down worker is not a provider failure. Every candidate would pay the full
-	// prepare timeout for the same dead control endpoint, so fail fast instead.
-	'RELAY_WORKER_UNREACHABLE']);
+const VOD_NO_FAILOVER_CODES=new Set(['VOD_COMPATIBILITY_REQUIRED','RELAY_CLIENT_UNSUPPORTED','VOD_CLIENT_UNSUPPORTED','VOD_USER_CANCELLED','ABORT_ERR']);
 export function shouldFailoverVod(error) {
 	if(!error||typeof error!=='object')return false;
 	const code=String(error.code||'').trim();

@@ -14,64 +14,6 @@ export const DEFAULT_LIVE_PRESET = 'ultrafast';
 export const LIVE_RECONNECT_DELAYS = [1000, 2000, 4000];
 export const LIVE_RECONNECT_BUDGET_MS = 15000;
 
-/**
- * Upstream deadlines for proxied media. The open deadline covers headers only.
- * The body-idle deadline is re-armed for every chunk, so a body that stops
- * producing is aborted instead of holding a transfer and its session forever.
- */
-export const MEDIA_OPEN_TIMEOUT_MS = 60000;
-export const MEDIA_BODY_IDLE_MS = 60000;
-export const MEDIA_PLAYLIST_LIMIT_BYTES = 4 * 1024 * 1024;
-
-export function createMediaDeadline({ controller, res, openMs = MEDIA_OPEN_TIMEOUT_MS, idleMs = MEDIA_BODY_IDLE_MS,
-	onTimeout = () => {}, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
-	let openTimer = null, idleTimer = null, closed = false, timedOut = false;
-	function clear(timer) { if (timer !== null) clearTimer(timer); return null; }
-	function fire(reason) {
-		if (closed || timedOut) return;
-		timedOut = true;
-		try { onTimeout(reason); } catch {}
-		try { controller?.abort(); } catch {}
-		// A body that already started must be destroyed: the client must never wait
-		// on a response that will not produce another byte. Before headers the
-		// response is left usable so the handler can answer 504.
-		try { if (res && res.headersSent && !res.writableEnded && !res.destroyed && typeof res.destroy === 'function') res.destroy(); } catch {}
-	}
-	return {
-		open(ms = openMs) {
-			openTimer = clear(openTimer);
-			// Deliberately ref'd: this timer is the only thing that will end a
-			// stalled request, so it must never be dropped by an idle event loop.
-			openTimer = setTimer(() => fire('open'), Math.max(1, Number(ms) || openMs));
-			return this;
-		},
-		clearOpen() { openTimer = clear(openTimer); return this; },
-		touch(ms = idleMs) {
-			if (closed) return this;
-			idleTimer = clear(idleTimer);
-			idleTimer = setTimer(() => fire('idle'), Math.max(1, Number(ms) || idleMs));
-			return this;
-		},
-		clearIdle() { idleTimer = clear(idleTimer); return this; },
-		close() { closed = true; openTimer = clear(openTimer); idleTimer = clear(idleTimer); return this; },
-		get timedOut() { return timedOut; }
-	};
-}
-
-/** Read an upstream body with a hard byte ceiling instead of buffering it whole. */
-export async function readBoundedStream(body, limit = MEDIA_PLAYLIST_LIMIT_BYTES, onChunk) {
-	const chunks = [];
-	let size = 0;
-	if (!body) return Buffer.alloc(0);
-	for await (const chunk of body) {
-		if (typeof onChunk === 'function') onChunk();
-		size += chunk?.length || 0;
-		if (size > limit) throw Object.assign(Error('The upstream playlist was too large.'), { status: 502, code: 'MEDIA_PLAYLIST_TOO_LARGE' });
-		chunks.push(Buffer.from(chunk));
-	}
-	return Buffer.concat(chunks);
-}
-
 /** Live/direct and relay live share this preset; VOD and catchup keep theirs. */
 export function livePreset(value = process.env.TELLYBOX_LIVE_PRESET) {
 	return LIVE_PRESETS.has(value) ? value : DEFAULT_LIVE_PRESET;
@@ -146,7 +88,7 @@ export function createDirectPlayer({origin, fetcher = fetch, maxSessions = 6, pr
 			if (typeof job.onStopped === 'function') { try { job.onStopped(); } catch {} }
 		}
 		const open=signal=>options.openStream?options.openStream(signal):fetcher(new URL('/proxy/ts/stream/'+channel.id,origin),{redirect:'error',signal});
-		let reader=null, reopenedFirst=null;
+		let reader=null;
 		function wait(ms) {
 			return new Promise(resolve=>{
 				if(job.stopped||job.controller.signal.aborted)return resolve();
@@ -154,28 +96,6 @@ export function createDirectPlayer({origin, fetcher = fetch, maxSessions = 6, pr
 				function done(){clearTimeout(timer);job.controller.signal.removeEventListener('abort',done);resolve();}
 				job.controller.signal.addEventListener('abort',done,{once:true});
 			});
-		}
-		// The reopen deadline covers the open phase only. A separate controller is
-		// used for it and is never left armed, so expiry cannot abort the body of a
-		// successful reopen; the body stays bound to the session controller alone.
-		function openWithin(factory, ms) {
-			const attempt=new AbortController();
-			let timer=null;
-			const expiry=new Promise((_,reject)=>{
-				timer=setTimeout(()=>{attempt.abort();reject(failure('The live stream did not reopen in time.'));},Math.max(1,ms));
-				timer.unref?.();
-			});
-			return Promise.race([factory(AbortSignal.any([job.controller.signal,attempt.signal])),expiry])
-				.finally(()=>{if(timer)clearTimeout(timer);});
-		}
-		// Wait for the first chunk of a reopened body without waiting forever.
-		async function firstChunk(candidate, ms) {
-			let timer=null;
-			try {
-				return await Promise.race([candidate.read().catch(()=>null),new Promise(resolve=>{
-					timer=setTimeout(()=>resolve(null),Math.max(1,ms));timer.unref?.();
-				})]);
-			} finally { if(timer)clearTimeout(timer); }
 		}
 		// A relay live upstream can end without the session ending: reopen the
 		// same channel with bounded backoff while the encoder and HLS output
@@ -190,19 +110,13 @@ export function createDirectPlayer({origin, fetcher = fetch, maxSessions = 6, pr
 					await wait(Math.max(0,Math.min(delay,deadline-now())));
 					if(job.stopped||now()>=deadline)break;
 					try {
-						const response=await openWithin(signal=>open(signal),Math.max(1,deadline-now()));
-						if(!response?.ok||!response.body){try{await response?.body?.cancel?.();}catch{}continue;}
-						const candidate=response.body.getReader();
-						// An accepted connection that produces no bytes is a failed
-						// attempt: it must consume the retry budget, not reset it.
-						const first=await firstChunk(candidate,Math.max(1,deadline-now()));
-						if(!first||first.done||!first.value||first.value.byteLength===0){try{await candidate.cancel();}catch{}continue;}
-						reader=candidate;reopenedFirst=Buffer.from(first.value);reopened=true;break;
+						const response=await open(AbortSignal.any([job.controller.signal,AbortSignal.timeout(Math.max(1,deadline-now()))]));
+						if(response.ok&&response.body){reader=response.body.getReader();reopened=true;break;}
+						await response.body?.cancel?.().catch(()=>{});
 					} catch {}
 				}
 			} finally {
 				job.reconnecting=false;
-				// Only a reopen that actually delivered data counts as progress.
 				if(reopened){job.lastRead=now();job.tracker.resume();setState('playing');}
 			}
 			return reopened;
@@ -261,7 +175,6 @@ export function createDirectPlayer({origin, fetcher = fetch, maxSessions = 6, pr
 			});
 			job.child.stdin.on('error',()=>{});
 			const input=Readable.from((async function*(){yield buffer;while(!job.stopped){
-				if(reopenedFirst){const head=reopenedFirst;reopenedFirst=null;yield head;continue;}
 				let next;
 				try{next=await reader.read();}catch(error){if(options.finite||!options.openStream||job.stopped)throw error;next={done:true};}
 				if(next.done){if(options.finite||!options.openStream)break;if(await reconnect())continue;if(!job.stopped)void stop();break;}

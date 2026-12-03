@@ -37,11 +37,6 @@ footer { border-top: 1px solid #30372e; padding-top: 20px; margin-top: 32px; fon
 
 section button { display:block; width:100%; text-align:left; margin:8px 0; padding:14px 18px; }
 
-/* Autoplay was blocked: make the play control obviously the next step. */
-.share-play-attention { animation: share-play-pulse 1.2s ease-in-out infinite alternate; }
-@keyframes share-play-pulse { from { box-shadow: 0 0 0 2px #c7ed8950; } to { box-shadow: 0 0 0 6px #c7ed8920; } }
-@media(prefers-reduced-motion: reduce) { .share-play-attention { animation:none; box-shadow: 0 0 0 3px #c7ed8980; } }
-
 /* Fullscreen playback: fill the screen, keep the picture centred, clear the safe areas. */
 .screen:fullscreen,
 .screen:-webkit-full-screen {

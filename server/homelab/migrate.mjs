@@ -82,13 +82,7 @@ export function migrateLegacy({ mediaDirectory, accessDirectory, directory, envi
 	}
 	mkdirSync(destination, { mode: 0o700 });
 	const env = materialize(checked, destination);
-	// Every file materialize() writes is generated from the imported configuration.
-	// An existing installation also has these files, so they are skipped here rather
-	// than copied; writing them again with 'wx' threw EEXIST and left a destination
-	// that the next migration refused.
-	const generated = new Set(['media/connection.json','media/seerr.json','media/insights.json','media/capabilities.json',
-		'access/dispatcharr.json','access/relay-media.json','access/push-gateway.json','access/opensubtitles.json',
-		'access/email.json','access/firebase-client.json','access/firebase-service-account.json']);
+	const generated = new Set(['media/connection.json','media/seerr.json','media/insights.json','access/dispatcharr.json','access/opensubtitles.json','access/email.json','access/firebase-client.json','access/firebase-service-account.json']);
 	const catalogue = new Set(['nonstop-metadata.json','dispatcharr-guide.json','trending-cache.json','series-links.json','vod-catalogue.json','vod-catalogue.json.series.json','vod-metadata.json']);
 	const retained = [];
 	for (const file of copies) {

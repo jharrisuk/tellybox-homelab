@@ -185,12 +185,7 @@ test('the heartbeat returns switching once, keeps owner checks, and still report
 		remoteControls: { guard: noop }, pausedPlayback: { observe: noop }, activity: { update: noop },
 		accountLimits: { guard: noop, media: noop, heartbeat: noop }, sessionLimits: { touch: noop, media: noop },
 		relayMediaService: { clientHeartbeat: noop, status: () => ({ leases: [{ leaseId: 'lease', resourceState: 'reconnecting' }] }) },
-		isAdmin: () => false, report: noop,
-		// The heartbeat records the ended/progress position through this helper,
-		// which lives at module scope in server.mjs and is therefore not in this
-		// sliced-function VM. Provide the real behaviour, not a noop.
-		sessionPositionSeconds: session => { const seconds = Number(session?.position);
-			return Number.isFinite(seconds) && seconds >= 0 ? seconds : 0; }
+		isAdmin: () => false, report: noop
 	});
 	async function progress(session, owner = 'owner') {
 		const result = {};

@@ -441,16 +441,8 @@ export function createUsbExport({
 		const job = { id: randomUUID(), planId: id, volumeId: planValue.volumeId, volume: publicVolume(planValue.volume), status: 'queued',
 			bytes: 0, totalBytes: planValue.totalBytes, filesDone: 0, filesTotal: planValue.files.length, current: '',
 			startedAt: clock(), finishedAt: null, cancelled: false, safeToRemove: false };
-		// Bound the job table without dropping work: only a finished job may be
-		// evicted. Losing a queued or running job would make its cancel or job
-		// lookup 404 and hide it from the per-volume exclusion, so if every slot
-		// holds live work the new job is refused instead.
-		if (jobs.size >= 64) {
-			const finished = [...jobs.entries()].find(([, entry]) => !['queued', 'running', 'cancelling'].includes(entry.status));
-			if (!finished) throw friendly('Another export is already running on this USB drive.');
-			jobs.delete(finished[0]);
-		}
 		jobs.set(job.id, job);
+		if (jobs.size > 64) jobs.delete(jobs.keys().next().value);
 		// One export at a time keeps source reads, USB writeback and memory bounded.
 		// A queued job is visible immediately and can still be cancelled.
 		queue = queue.then(() => run(job, planValue)).catch(() => {});

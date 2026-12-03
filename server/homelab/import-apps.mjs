@@ -1,37 +1,13 @@
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, open, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const MAX_APK = 128 * 1024 * 1024;
 const PACKAGE = 'app.tellybox.homelab';
-const LOCK_STALE_MS = 10 * 60 * 1000;
 const fields = ['package', 'flavour', 'versionCode', 'versionName', 'minSdk', 'url', 'bytes', 'sha256', 'notes'];
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-
-const pidAlive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
-
-// A crash between mkdir and the finally cleanup used to wedge every later import.
-// An existing lock is recovered once when its owner is gone: the recorded pid is
-// dead, or the lock is older than any real import.
-async function acquireLock(lock) {
-	for (let attempt = 0; ; attempt++) {
-		try { await mkdir(lock); return; }
-		catch (error) {
-			if (error.code !== 'EEXIST' || attempt > 0) throw error;
-			const stat = await lstat(lock).catch(missing => { if (missing.code === 'ENOENT') return null; throw missing; });
-			if (!stat) continue;
-			let stale = Date.now() - stat.mtimeMs > LOCK_STALE_MS;
-			if (!stale && stat.isDirectory()) {
-				const recorded = await readFile(path.join(lock, 'pid'), 'utf8').then(value => Number(value.trim()), () => NaN);
-				stale = Number.isSafeInteger(recorded) && recorded > 0 && !pidAlive(recorded);
-			}
-			if (!stale) throw error;
-			await rm(lock, { recursive: true, force: true });
-		}
-	}
-}
 
 async function plainPath(filename) {
 	for (let current = path.resolve(filename);; current = path.dirname(current)) {
@@ -96,8 +72,7 @@ export async function importPublicApps(stage, configuration) {
 	await plainPath(destination);
 	await mkdir(destination, { recursive: true });
 	const lock = path.join(root, '.public-app-import.lock');
-	await acquireLock(lock);
-	await writeFile(path.join(lock, 'pid'), String(process.pid) + '\n', { mode: 0o600 }).catch(() => {});
+	await mkdir(lock);
 	const pending = path.join(destination, `.latest-${randomUUID()}.tmp`);
 	const staged = [];
 	try {
@@ -124,8 +99,7 @@ export async function importPublicApps(stage, configuration) {
 	} finally {
 		await rm(pending, { force: true });
 		for (const temporary of staged) await rm(temporary, { force: true });
-		// Recursive: the lock holds our pid file. Never leave it behind.
-		await rm(lock, { recursive: true, force: true });
+		await rmdir(lock);
 	}
 }
 

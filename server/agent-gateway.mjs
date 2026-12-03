@@ -87,21 +87,6 @@ export function scrub(value, depth = 0) {
 	return value;
 }
 
-// The message contract the Android app relies on: a finished assistant
-// message carries `type: 'assistant'`, a `content` array of parts (the answer
-// lives in the `text` of the text parts), and a numeric `time.completed`
-// (epoch ms). OpenCode V2 marks `time.completed` optional on
-// Session.Message.Assistant: it is absent while the run is still going and
-// appears when the message finishes. The gateway passes messages through
-// untouched; this predicate is the shape the running derivation and the tests
-// pin down.
-export function isFinishedAssistant(message) {
-	return message?.type === 'assistant'
-		&& Array.isArray(message.content)
-		&& typeof message.time?.completed === 'number'
-		&& Number.isFinite(message.time.completed);
-}
-
 function readJson(file, fallback) {
 	try { return JSON.parse(readFileSync(file, 'utf8')); }
 	catch { return fallback; }
@@ -142,12 +127,6 @@ export function installAgent(app, options) {
 	let config = readJson(configFile, { enabled: false });
 	if (typeof config?.enabled !== 'boolean') config = { enabled: false };
 	const sessions = new Map(Object.entries(readJson(sessionsFile, {}))); // owner -> { id, agent }
-	// owner -> { sessionID, since }: the newest ask this process accepted with
-	// 202, and the clock reading taken just before the prompt was queued.
-	// /api/agent/state derives `running` from this record plus the message
-	// contract above. In-memory only: a gateway restart forgets in-flight runs
-	// and reports running:false until the next accepted ask.
-	const accepted = new Map();
 	const usage = new Map();
 	// Owner -> newest-first list of { id, agent, title, updated, preview, questions }.
 	// Metadata only: the transcript itself is read from the runtime on demand and
@@ -355,58 +334,6 @@ export function installAgent(app, options) {
 		return state;
 	}
 
-	// Completion proof for an accepted run: read the same messages the app
-	// reads and look at the newest assistant message. It proves completion only
-	// when it is finished (numeric time.completed) at or after the acceptance
-	// clock reading, so a previous turn's answer can never clear a newer run.
-	// A failed, slow or missing read proves nothing and keeps running:true.
-	const PROOF_WAIT = 1_800;
-	const proofReads = new Map(); // owner -> { sessionID, since, promise }
-	function completionProven(owner, sessionID, since) {
-		let entry = proofReads.get(owner);
-		if (!entry || entry.sessionID !== sessionID || entry.since !== since) {
-			const promise = Promise.resolve().then(() => client.messages(sessionID)).then(result => {
-				const rows = Array.isArray(result?.data) ? result.data : [];
-				for (let index = rows.length - 1; index >= 0; index -= 1) {
-					const message = rows[index];
-					if (message?.type !== 'assistant') continue;
-					return isFinishedAssistant(message) && message.time.completed >= since;
-				}
-				return false;
-			}).catch(() => false);
-			entry = { sessionID, since, promise };
-			proofReads.set(owner, entry);
-			// Concurrent state polls share one read; drop it once settled so the
-			// next poll reads fresh messages.
-			promise.then(() => { if (proofReads.get(owner) === entry) proofReads.delete(owner); });
-		}
-		// The state route must answer even when the runtime hangs: the read gets
-		// a bounded wait, and a timeout counts as "not proven".
-		return Promise.race([
-			entry.promise,
-			new Promise(resolve => { const timer = setTimeout(() => resolve(false), PROOF_WAIT); timer.unref?.(); })
-		]);
-	}
-
-	async function runningNow(req) {
-		const owner = ownerOf(req);
-		for (;;) {
-			const session = sessions.get(owner);
-			const record = accepted.get(owner);
-			if (!session || !record || record.sessionID !== session.id) {
-				accepted.delete(owner);
-				return false;
-			}
-			if (!await completionProven(owner, session.id, record.since)) return true;
-			// Proven. Clear only the record we proved: a newer ask may have landed
-			// while the read was in flight, and it gets its own check.
-			if (accepted.get(owner) === record) {
-				accepted.delete(owner);
-				return false;
-			}
-		}
-	}
-
 	// A short health memo so every page load does not wait on OpenCode. The
 	// config route must answer within two seconds even when the runtime is down.
 	let health = { at: 0, ok: false, version: '', keyConfigured: null };
@@ -448,16 +375,11 @@ export function installAgent(app, options) {
 	app.get('/api/agent/state', async (req, res) => {
 		res.setHeader('Cache-Control', 'no-store');
 		const session = sessions.get(ownerOf(req));
-		// `running` is additive: every existing field keeps its meaning. The
-		// proof read runs beside the health memo so a hung runtime cannot
-		// stretch this route past the bounded wait.
-		const [config, running] = await Promise.all([configState(), runningNow(req)]);
 		res.json({
 			role: roleOf(req),
 			agent: agentOf(req),
-			...config,
+			...await configState(),
 			sessionID: session?.id || null,
-			running,
 			version: health.version || '',
 			fullFamily
 		});
@@ -501,11 +423,7 @@ export function installAgent(app, options) {
 				return res.status(429).json({ error: `Daily assistant budget of $${budget.budget} reached. Try again after midnight UTC.` });
 			}
 			if (!take(ownerOf(req), role)) return res.status(429).json({ error: 'Too many questions. Try again later.' });
-			// Take the clock reading before the prompt is queued: any message this
-			// run produces is stamped at or after it.
-			const since = clock();
 			state = await askOnce(req, text.trim(), state);
-			accepted.set(ownerOf(req), { sessionID: state.id, since });
 			remember(ownerOf(req), state, text.trim());
 			audit(req, 'ask', { sessionID: state.id, agent: state.agent, preview: scrubText(text.trim()).slice(0, 200) });
 			health = { ...health, at: Date.now(), ok: true };
@@ -520,19 +438,13 @@ export function installAgent(app, options) {
 		if (!sameOrigin(req)) return res.status(403).json({ error: 'Open this page directly in Tellybox and try again.' });
 		const state = sessions.get(ownerOf(req));
 		if (!state) return res.status(409).json({ error: 'Nothing is running.' });
-		const record = accepted.get(ownerOf(req));
 		try {
 			await client.interrupt(state.id);
-			// The runtime acknowledged the stop: either it interrupted the run or
-			// nothing was running in it. Either way the accepted run is over. Keep
-			// a newer acceptance that landed while the interrupt was in flight.
-			if (accepted.get(ownerOf(req)) === record) accepted.delete(ownerOf(req));
 			audit(req, 'stop', { sessionID: state.id });
 			res.json({ ok: true });
 		} catch (error) {
 			if (error?.status === 404) {
 				sessions.delete(ownerOf(req));
-				accepted.delete(ownerOf(req));
 				saveSessions();
 				return res.status(409).json({ error: 'Nothing is running.' });
 			}
@@ -613,7 +525,6 @@ export function installAgent(app, options) {
 			// The metadata entry stays in history; the live session is forgotten so
 			// the next ask starts a fresh one.
 			sessions.delete(owner);
-			accepted.delete(owner);
 			saveSessions();
 			audit(req, 'agent_new', { sessionID: state.id });
 		}

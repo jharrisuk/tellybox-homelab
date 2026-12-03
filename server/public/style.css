@@ -1155,38 +1155,3 @@ button.agent-launcher { padding: 0; font: inherit; cursor: pointer; }
 /* With the pill moved into the progress row, keep the Resume action on the
    right of the foot exactly where it was. */
 .continue-card .continue-foot { justify-content: flex-end; }
-
-/* Retry and loading surfaces shared by the viewer pages. Every one reuses the
-   existing brand pulse so a slow or failed request never looks frozen. */
-.brand-loading.detail-loading,
-.brand-loading.discover-loading { min-height: 140px; }
-.brand-loading.coming-page-loading { min-height: 150px; }
-.brand-loading.detail-loading img,
-.brand-loading.discover-loading img,
-.brand-loading.coming-page-loading img { width: 56px; height: 56px; }
-.detail-loading-text { margin: 10px 0 0; color: var(--muted); font-size: 12px; }
-.detail-error-panel {
-	margin: 18px 0 0;
-	padding: 14px 16px;
-	border: 1px solid var(--line);
-	border-radius: 10px;
-	background: var(--panel);
-	display: flex;
-	flex-wrap: wrap;
-	gap: 10px 16px;
-	align-items: center;
-}
-.detail-error-text { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
-.home-transport-notice {
-	margin: 0 0 16px;
-	padding: 12px 14px;
-	border: 1px solid var(--line);
-	border-radius: 10px;
-	background: var(--panel);
-	display: flex;
-	flex-wrap: wrap;
-	gap: 10px 16px;
-	align-items: center;
-}
-.home-transport-notice p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
-.search-error { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }

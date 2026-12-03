@@ -590,16 +590,13 @@ export function installAuth(app, options) {
 	app.get('/api/capabilities', (req, res) => {
 		res.setHeader('Cache-Control', 'no-store');
 		const playbackDefaults = options.playbackDefaults?.status() || { englishSubtitles:false, autoNext:false, skipIntros:false };
-		// Reported live rather than at boot: when the WAN is down the app hides the
-		// sections that cannot work instead of offering buttons that fail.
-		const upstream = options.upstreamStatus?.();
-		res.json({ ...options.installationCapabilities, playbackDefaults, canShare:canShare(req),canDownload:(options.remoteControls?.allowed(req.jserverViewer)??true)&&(options.accountLimits?.allowed(req.jserverViewer,true)??true), ...(upstream ? { upstream } : {}) });
+		res.json({ ...options.installationCapabilities, playbackDefaults, canShare:canShare(req),canDownload:(options.remoteControls?.allowed(req.jserverViewer)??true)&&(options.accountLimits?.allowed(req.jserverViewer,true)??true) });
 	});
 	app.use('/api/shares', (req, res, next) => {
 		if (!canShare(req)) return res.status(403).json({ error: 'Sharing is available to administrators or at home.' });
 		next();
 	});
-	return { resolveApp: apps.resolve, viewerAccount: viewer => viewer?.deviceId ? {...viewer,personId:undefined,personName:undefined,...people.device(viewer.deviceId)} : viewer, identity, isLocal: local, isHome: req => local(req) || home(req), isOwnerAdmin: ownerAdmin, revokeOwner: disconnect, validOwner: key => key === 'local' || (key.startsWith('email:') ? people.validOwner(key) : key.startsWith('share:') ? Boolean(options.validShareOwner?.(key)) : key.startsWith('app:') ? apps.validOwner(key) : key.startsWith('home:') ? Boolean(options.homeNetwork?.matches(key.slice(5))) : (() => {
+	return { viewerAccount: viewer => viewer?.deviceId ? {...viewer,personId:undefined,personName:undefined,...people.device(viewer.deviceId)} : viewer, identity, isLocal: local, isHome: req => local(req) || home(req), isOwnerAdmin: ownerAdmin, revokeOwner: disconnect, validOwner: key => key === 'local' || (key.startsWith('email:') ? people.validOwner(key) : key.startsWith('share:') ? Boolean(options.validShareOwner?.(key)) : key.startsWith('app:') ? apps.validOwner(key) : key.startsWith('home:') ? Boolean(options.homeNetwork?.matches(key.slice(5))) : (() => {
 		const config = read(passwordPath, null);
 		const session = read(sessionPath, {})[key];
 		return Boolean(config && session && session.expires > Date.now() && session.version === config.version);

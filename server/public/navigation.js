@@ -20,7 +20,6 @@
 		['Activity', '/activity', ''],
 	];
 	const nav = panel.querySelector('nav');
-	let activityEntry;
 	if (nav) {
 		const view = new URLSearchParams(location.search).get('view');
 		const active = view === 'movies' ? '/?view=movies'
@@ -46,10 +45,6 @@
 			link.className = 'nav-item' + (extra ? ' ' + extra : '') + (href === active ? ' active' : '');
 			if (href === active) link.setAttribute('aria-current', 'page');
 			else link.removeAttribute('aria-current');
-			if (href === '/activity') {
-				link.hidden = true;
-				activityEntry = link;
-			}
 			keep.add(link);
 			nav.append(link);
 		}
@@ -64,14 +59,12 @@
 	// full Settings page; a signed-in remote viewer reaches their own Watching
 	// settings, never the admin surface.
 	const settingsLink = document.querySelector('#remoteSettings');
-	if (settingsLink || activityEntry) {
+	if (settingsLink) {
 		fetch('/api/auth/status', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
 			.then(response => response.ok ? response.json() : null)
 			.then(access => {
 				if (!access) return;
 				const atHome = Boolean(access.local || access.home);
-				if (activityEntry) activityEntry.hidden = !(atHome || access.admin === true);
-				if (!settingsLink) return;
 				settingsLink.hidden = !(atHome || access.authenticated);
 				settingsLink.textContent = 'Settings';
 				if (atHome) settingsLink.href = access.local ? '/settings'

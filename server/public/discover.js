@@ -14,7 +14,6 @@ function node(tag, text, className) {
 }
 function retryable(message, retry) {
 	const status = $('#discoverStatus');
-	if (!status) return;
 	status.textContent = message;
 	let button = $('#discoverRetry');
 	if (!button) {
@@ -26,46 +25,14 @@ function retryable(message, retry) {
 	button.hidden = false;
 	button.onclick = () => { button.hidden = true; retry(); };
 }
-// One error surface for the whole page: #discoverStatus plus a single
-// #discoverRetry. A failed rail or shelf leaves its own area empty instead of
-// stacking another message and another button underneath it.
-function clearRetry() { const button = $('#discoverRetry'); if (button) button.hidden = true; }
-// The animated treatment from style.css, so a slow provider never looks frozen.
-function loadingPanel(label) {
-	const box = node('div', undefined, 'brand-loading discover-loading');
-	box.setAttribute('role', 'status');
-	box.setAttribute('aria-label', label);
-	const mark = node('img'); mark.src = '/tellybox-mark.svg'; mark.alt = '';
-	const dots = node('span', '•••', 'loading-dots'); dots.setAttribute('aria-hidden', 'true');
-	box.append(mark, dots, node('p', label, 'detail-loading-text'));
-	return box;
-}
 async function api(route, body, options = {}) {
-	// One friendly sentence for transport failures, declared here so the helper
-	// stays self-contained. A viewer never sees "TypeError: Failed to fetch".
-	const transportMessage = 'Couldn’t reach your Tellybox. Check your connection and try again.';
 	const init = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {};
-	// A hung provider must fail into the one retry, not freeze the page. The
-	// caller's signal still aborts at once when the mode changes.
-	const timeout = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(12000) : null;
-	if (options && options.signal) init.signal = timeout && AbortSignal.any ? AbortSignal.any([options.signal, timeout]) : options.signal;
-	else if (timeout) init.signal = timeout;
-	let response;
-	try { response = await fetch(route, init); }
-	catch (error) {
-		if (error && error.name === 'AbortError') throw error;
-		const failure = new Error(transportMessage);
-		failure.code = 'TRANSPORT';
-		throw failure;
-	}
+	if (options && options.signal) init.signal = options.signal;
+	const response = await fetch(route, init);
 	if (response.status === 401) { location.assign('/login'); throw new Error('Please sign in again.'); }
-	// A proxy error page is not JSON: check the status first and swallow a bad
-	// body so viewers never see raw parse errors like "Unexpected token '<'".
-	if (!response.ok) {
-		const data = await response.json().catch(() => ({}));
-		throw new Error(data.error || 'Please try again.');
-	}
-	return response.json();
+	const data = await response.json();
+	if (!response.ok) throw new Error(data.error || 'Please try again.');
+	return data;
 }
 
 // Shelves (discover services and charts) start together through a small worker
@@ -240,16 +207,13 @@ function card(item) {
 	return button;
 }
 async function load(more = false, silent = false) {
-	clearRetry();
+	const retry = $('#discoverRetry'); if (retry) retry.hidden = true;
 	const generation = ++state.generation;
 	const page = more ? state.page + 1 : 1;
 	state.loading = true;
 	$('#discoverMore').disabled = true;
 	$('#refreshRequests').disabled = true;
-	if (!silent) {
-		$('#discoverStatus').textContent = '';
-		if (!more) $('#discoverGrid').replaceChildren(loadingPanel('Loading titles…'));
-	}
+	if (!silent) $('#discoverStatus').textContent = 'Loading…';
 	try {
 		const docs = state.mode === 'documentaries';
 		const route = state.mode === 'services' ? `/api/discover/provider/${state.provider}?page=${page}` : state.mode === 'requests' ? `/api/discover/requests?page=${page}` : `/api/discover?type=${docs ? state.documentaryType : state.mode}&q=${encodeURIComponent(state.query)}&genre=${encodeURIComponent(docs ? 'Documentary' : state.genre)}&excludeDocumentaries=${!docs}&sort=${state.query ? 'popular' : state.sort}&page=${page}`;
@@ -258,15 +222,10 @@ async function load(more = false, silent = false) {
 		state.page = data.page; state.pages = data.pages;
 		if (!more) $('#discoverGrid').replaceChildren();
 		$('#discoverGrid').append(...data.items.map(card));
-		$('#discoverStatus').textContent = data.items.length ? state.mode === 'requests' ? 'Everything we’ve added to the list. Look for “Ready to watch” when it arrives.' : '' : data.page < data.pages ? 'No matches on these pages. Choose Show more to keep looking.' : more ? 'No more titles to show.' : state.mode === 'requests' ? 'Nothing on the list yet. Discover something you’d like to watch.' : `No matching ${state.mode === 'tv' ? 'series' : 'films'}. ${state.query ? 'Try a different search.' : 'Try a different genre.'}`;
+		$('#discoverStatus').textContent = data.items.length ? state.mode === 'requests' ? 'Everything we’ve added to the list. Look for “Ready to watch” when it arrives.' : '' : data.page < data.pages ? 'No matches on these pages. Choose Show more to keep looking.' : more ? 'No more titles to show.' : state.mode === 'requests' ? 'Nothing on the list yet. Discover something you’d like to watch.' : `No matching ${state.mode === 'tv' ? 'series' : 'films'}. Try a different search.`;
 		$('#discoverMore').hidden = data.page >= data.pages;
 	} catch (error) {
-		if (generation === state.generation) {
-			// A failed page renders nothing of its own; one message and one retry
-			// stay at the page level. A silent background refresh keeps what it had.
-			if (!more && !silent) $('#discoverGrid').replaceChildren();
-			retryable(error.message, () => load(more));
-		}
+		if (generation === state.generation) retryable(error.message, () => load(more));
 	} finally {
 		if (generation === state.generation) { state.loading = false; $('#discoverMore').disabled = false; $('#refreshRequests').disabled = false; }
 	}
@@ -314,30 +273,20 @@ async function showDetails(type, id) {
 	const generation = ++state.detailGeneration;
 	state.detailType = type;
 	state.detailId = id;
-	$('#requestBody').replaceChildren(loadingPanel('Loading title…'));
+	$('#requestBody').replaceChildren(node('h2', 'Loading title…'));
 	if (!dialog.open) dialog.showModal();
 	try {
 		const item = await api(`/api/discover/${type}/${id}`);
 		if (generation !== state.detailGeneration || !dialog.open) return;
 		renderDetails(item);
 	} catch (error) {
-		if (generation !== state.detailGeneration || !dialog.open) return;
-		// One message and one retry inside the dialog; the page behind it is
-		// untouched.
-		const body = $('#requestBody');
-		const note = node('p', error.message || 'We could not load this title just now.', 'request-feedback');
-		note.setAttribute('role', 'alert');
-		const retry = node('button', 'Try again', 'button secondary');
-		retry.type = 'button';
-		retry.onclick = () => { retry.disabled = true; retry.textContent = 'Trying again…'; void showDetails(type, id); };
-		body.replaceChildren(note, retry);
+		if (generation !== state.detailGeneration) return;
+		$('#requestBody').replaceChildren(node('p', error.message, 'request-feedback'));
 	}
 }
 function renderDetails(item) {
 	const body = $('#requestBody'); body.replaceChildren();
-	// A TV detail without seasons must not throw: default once, use everywhere.
-	const seasons = Array.isArray(item.seasons) ? item.seasons : [];
-	const missingSeasons = item.type === 'tv' && seasons.some(season => season.requestable);
+	const missingSeasons = item.type === 'tv' && Array.isArray(item.seasons) && item.seasons.some(season => season.requestable);
 	const heading = node('div', undefined, 'request-summary');
 	const text = node('div');
 	const title = node('h2', item.title); title.id = 'requestTitle';
@@ -356,12 +305,12 @@ function renderDetails(item) {
 		// open links. Only genuinely missing seasons carry a request checkbox.
 		fieldset.append(node('legend', item.watchId ? 'Seasons' : item.vodAvailable ? 'Request a local copy \u00b7 choose seasons' : 'Choose seasons'));
 		if (!item.watchId && missingSeasons) fieldset.append(node('p', 'Add it once. We keep watching for future episodes and new seasons automatically.'));
-		if (missingSeasons && seasons.some(season => season.requestable && season.number > 0)) {
+		if (missingSeasons && item.seasons.some(season => season.requestable && season.number > 0)) {
 			const all = node('button', 'Select all available to request', 'button quiet'); all.type = 'button';
 			all.onclick = () => { for (const input of inputs) if (!input.disabled && Number(input.value) > 0) input.checked = true; updateButton(); };
 			fieldset.append(all);
 		}
-		for (const season of seasons) {
+		for (const season of item.seasons) {
 			const description = node('span', season.name + (season.year ? ` \u00b7 ${season.year}` : '') + ' ');
 			description.append(node('small', `\u00b7 ${season.episodes} episodes \u00b7 ${jserverUI.status(season.statusLabel).toLowerCase()}`));
 			if (item.watchId && season.status === 5) {
@@ -378,15 +327,15 @@ function renderDetails(item) {
 			input.onchange = () => updateButton(); inputs.push(input);
 			label.append(input, description); fieldset.append(label);
 		}
-		if (!seasons.length) fieldset.append(node('p', 'Season information is not available yet.'));
+		if (!item.seasons.length) fieldset.append(node('p', 'Season information is not available yet.'));
 		body.append(fieldset);
 	}
 	const actions = node('div', undefined, 'request-actions');
 	
-	const localSeasons = item.type === 'tv' && seasons.some(season => season.status === 5);
+	const localSeasons = item.type === 'tv' && item.seasons.some(season => season.status === 5);
 	if (item.watchId && (item.type === 'movie' || !localSeasons)) { const link = node('a', item.type === 'tv' ? 'Open series' : 'Watch in Tellybox', 'button primary'); link.href = '/?item=' + encodeURIComponent(item.watchId) + '&from=discover'; link.addEventListener('click', () => { saveHandoffState(); armListOrigin(); }); actions.append(link); }
 	const request = node('button', item.watchId ? (item.type === 'tv' ? 'Add missing seasons' : 'Local copy available') : item.type === 'tv' ? 'Add seasons to local collection' : 'Add to local collection', 'button ' + (item.watchId ? 'secondary' : 'primary'));
-	const canRequest = item.watchId ? item.type === 'tv' && seasons.some(s => s.requestable) : item.type === 'tv' ? seasons.some(s => s.requestable) : item.requestable;
+	const canRequest = item.watchId ? item.type === 'tv' && item.seasons.some(s => s.requestable) : item.type === 'tv' ? item.seasons.some(s => s.requestable) : item.requestable;
 	if (canRequest) actions.append(request);
 	const refresh = node('button', 'Refresh status', 'button quiet'); refresh.onclick = () => showDetails(item.type, item.id); actions.append(refresh);
 	const message = node('p', item.watchId ? (item.type === 'tv' ? 'Local episodes play first. Add any missing seasons above.' : 'Playing from your local library.') : canRequest ? 'We’ll download a copy to your media server when a suitable release is found.' : 'It’s on the list. When a copy arrives, it’ll be waiting in your collection.', 'request-feedback'); message.setAttribute('role', 'status');
@@ -453,13 +402,9 @@ function shelf(title, items, parent, action, note) {
 async function loadFeeds() {
 	const generation=++state.generation, mode=state.mode, parent=$('#discoveryFeeds');
 	startShelves();
-	clearRetry();
-	$('#discoverStatus').textContent='';
-	// One animated placeholder for the whole area, replaced by the shelves.
-	parent.replaceChildren(loadingPanel('Finding something good…'));
+	$('#discoverStatus').textContent='Finding something good…';
 	try {
 		const options=await api('/api/discover/options',undefined,{signal:shelfSignal()}); if(generation!==state.generation)return;
-		parent.replaceChildren();
 		if(mode==='for-you') {
 			const intro=node('div',undefined,'taste-intro');
 			intro.append(node('p','Like a few titles or choose your interests. Suggestions stay personal to this browser; watched and disliked titles are left out.'));
@@ -476,7 +421,7 @@ async function loadFeeds() {
 			// order, so the whole landing page is one round trip. If an older
 			// server does not expose it, fall back to the provider rails.
 			const freshHolder=node('div'); parent.append(freshHolder);
-			freshHolder.append(loadingPanel('Finding new releases this week…'));
+			freshHolder.append(node('p','Finding new releases this week…','discover-meta'));
 			try {
 				const data=await api('/api/discover/new-this-week',undefined,{signal:shelfSignal()}); if(generation!==state.generation)return;
 				freshHolder.remove();
@@ -494,31 +439,25 @@ async function loadFeeds() {
 				freshHolder.remove();
 				const jobs=options.providers.map(provider=>{
 					const holder=node('div'); parent.append(holder);
-					holder.append(loadingPanel('Finding recent '+provider.name+' releases…'));
+					holder.append(node('p','Finding recent '+provider.name+' releases…','discover-meta'));
 					return()=>loadProviderShelf(provider,holder,generation,options.note);
 				});
 				$('#discoverStatus').textContent='New releases are temporarily unavailable; showing recent service releases.';
 				await shelfPool(generation,jobs);
 			}
 		}
-	} catch(error) {
-		if(generation!==state.generation||error.name==='AbortError')return;
-		// One surface for the whole area, not a button per failed request.
-		parent.replaceChildren();
-		retryable(error.message, () => switchMode(mode));
-	}
+	} catch(error) { if(generation===state.generation&&error.name!=='AbortError') { $('#discoverStatus').textContent=error.message; const retry=node('button','Try again','button secondary'); retry.onclick=()=>switchMode(mode); parent.append(retry); } }
 }
 async function loadProviderShelf(provider,holder,generation,note) {
 	if(generation!==state.generation)return;
-	holder.replaceChildren(loadingPanel('Finding recent '+provider.name+' releases…'));
+	holder.replaceChildren(node('p','Finding recent '+provider.name+' releases…','discover-meta'));
 	try {
 		const data=await api('/api/discover/provider/'+provider.id,undefined,{signal:shelfSignal()}); if(generation!==state.generation)return;
 		holder.replaceChildren(); shelf(provider.name,data.items.slice(0,12),holder,()=>openProvider(provider,note));
 	} catch(error) {
 		if(generation!==state.generation||error.name==='AbortError')return;
-		// The failed shelf renders nothing; the page-level retry reloads the area.
-		holder.replaceChildren();
-		retryable(error.message, () => switchMode(state.mode));
+		holder.replaceChildren(node('p',provider.name+': '+error.message,'status'));
+		const retry=node('button','Try again','button quiet'); retry.onclick=()=>{void loadProviderShelf(provider,holder,state.generation,note);}; holder.append(retry);
 	}
 }
 function openProvider(provider,note) {
@@ -559,10 +498,9 @@ function searchChart(item) {
 	location.assign('/search?'+new URLSearchParams({q:item.chartTitle||item.title}));
 }
 async function loadTrending(groupId='highlights',onlyGroup=false) {
-	const generation=++state.generation,parent=$('#discoveryFeeds');startShelves();clearRetry();parent.replaceChildren(loadingPanel('Loading charts…'));$('#discoverStatus').textContent='';
+	const generation=++state.generation,parent=$('#discoveryFeeds');startShelves();parent.replaceChildren();$('#discoverStatus').textContent='Loading charts…';
 	try {
 		const options=await api('/api/discover/trending',undefined,{signal:shelfSignal()});if(generation!==state.generation)return;
-		parent.replaceChildren();
 		const filters=node('div',undefined,'genre-filters');filters.setAttribute('aria-label','Trending categories');parent.append(filters);
 		if(onlyGroup)filters.hidden=true;
 		else for(const group of options.groups){const selected=group.id===groupId,button=node('button',group.name,'chip'+(selected?' active':''));button.setAttribute('aria-pressed',String(selected));button.onclick=()=>loadTrending(group.id);filters.append(button);if(selected)requestAnimationFrame(()=>{filters.scrollLeft=button.offsetLeft-filters.offsetLeft-16;});}
@@ -570,12 +508,11 @@ async function loadTrending(groupId='highlights',onlyGroup=false) {
 		const group=options.groups.find(g=>g.id===groupId)||(onlyGroup?null:options.groups[0]);
 		if(!group)throw Error('This chart is temporarily unavailable.');
 		// Holders keep the chart order while the same small pool bounds how many
-		// chart requests are in flight; a failed chart leaves its holder empty and
-		// the page-level retry reloads the charts once.
+		// chart requests are in flight; each shelf can still retry on its own.
 		const jobs=group.rows.map(key=>{const holder=node('section',undefined,'trending-section');parent.append(holder);return()=>row(key,holder,generation);});
 		await shelfPool(generation,jobs);
 		async function row(key,holder,generation){
-			holder.replaceChildren(loadingPanel('Finding the latest chart…'));
+			holder.replaceChildren(node('p','Finding the latest chart…','discover-meta'));
 			try{const data=await api('/api/discover/trending/'+key,undefined,{signal:shelfSignal()});if(generation!==state.generation)return;holder.replaceChildren();
 				const heading=node('div',undefined,'shelf-heading');heading.append(node('h2',data.title));holder.append(heading);
 				if(data.week)holder.append(node('p','Week ending '+new Date(data.week+'T12:00:00Z').toLocaleDateString('en-GB',{day:'numeric',month:'short'}),'discover-note'));
@@ -583,7 +520,7 @@ async function loadTrending(groupId='highlights',onlyGroup=false) {
 				const list=node('div',undefined,'discovery-row');list.append(...data.items.map(card));holder.append(list);
 				if(!data.items.length)holder.append(node('p','No titles are available in this chart yet.','discover-meta'));
 				
-			}catch(error){if(generation!==state.generation||error.name==='AbortError')return;holder.replaceChildren();retryable(error.message,()=>loadTrending(groupId,onlyGroup));}
+			}catch(error){if(generation!==state.generation||error.name==='AbortError')return;holder.replaceChildren(node('p',error.message,'discover-meta'));const retry=node('button','Retry chart','button secondary');retry.onclick=()=>{void row(key,holder,generation);};holder.append(retry);}
 		}
-	}catch(error){if(generation!==state.generation||error.name==='AbortError')return;parent.replaceChildren();retryable(error.message,()=>loadTrending(groupId,onlyGroup));}
+	}catch(error){if(generation!==state.generation||error.name==='AbortError')return;$('#discoverStatus').textContent=error.message;const retry=node('button','Retry charts','button secondary');retry.onclick=()=>loadTrending(groupId,onlyGroup);parent.append(retry);}
 }

@@ -5,29 +5,6 @@ import path from 'node:path';
 const hash = value => createHash('sha256').update(value).digest('hex');
 const lifetime = 24 * 60 * 60 * 1000;
 
-// setTimeout stores its delay in a signed 32-bit integer. A 30-day share is
-// 2,592,000,000 ms, which overflows that range and makes Node fire the timer on
-// the next tick: a fresh link would destroy its own response. Schedule in
-// bounded hops and re-check the absolute expiry each time instead.
-export const SHARE_TIMER_MAX_MS = 60 * 60 * 1000;
-export function armShareExpiry(expires, onExpire, { now = Date.now, maxDelay = SHARE_TIMER_MAX_MS } = {}) {
-	const limit = Math.max(1, Math.min(2 ** 31 - 1, Number(maxDelay) || SHARE_TIMER_MAX_MS));
-	let timer;
-	let cleared = false;
-	const arm = () => {
-		if (cleared) return;
-		const remaining = Number(expires) - now();
-		if (!Number.isFinite(remaining)) return;
-		if (remaining <= 0) return onExpire();
-		timer = setTimeout(arm, Math.min(limit, Math.max(1, remaining)));
-		timer.unref?.();
-	};
-	arm();
-	return {
-		clear() { cleared = true; clearTimeout(timer); }
-	};
-}
-
 export function createShares(directory, { now = Date.now, onRevoke = () => {} } = {}) {
 	const file = path.join(directory, 'shares.json');
 	let entries = {};
@@ -94,8 +71,8 @@ export function installPublicShares(app, options) {
 		req.jserverOwner = share.owner;
 		req.jserverViewer = { ...identity(req), shareId: share.id, browser: 'Shared link · ' + (req.get('user-agent') || 'Browser').slice(0, 200) };
 		// End an in-flight direct stream too, rather than waiting for the next segment request.
-		const expiry = armShareExpiry(share.expires, () => res.destroy());
-		res.on('close', () => expiry.clear());
+		const expiry = setTimeout(() => res.destroy(), Math.max(1, share.expires - Date.now())).unref();
+		res.on('close', () => clearTimeout(expiry));
 		next();
 	});
 	app.get('/share/:token', (req, res) => res.sendFile(path.join(publicDirectory, 'share-player.html')));

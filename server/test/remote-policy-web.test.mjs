@@ -28,7 +28,7 @@ const failureSlice = between(appSource, 'function policyDenialFromBody(', 'funct
 const episodeSlice = between(appSource, 'function episodeNumber(', 'function card(');
 const shareLiveSlice = between(shareSource, 'function updateLiveControls(', 'function stopForPolicy(');
 
-function appFixture({ api, fetch } = {}) {
+function appFixture({ api, fetch, playbackClock = () => 0 } = {}) {
 	const nodes = new Map();
 	const seekLabel = fakeNode();
 	nodes.set('#castSeek', fakeNode({ closest: () => seekLabel }));
@@ -57,7 +57,7 @@ function appFixture({ api, fetch } = {}) {
 		return Promise.resolve({});
 	});
 	const context = {
-		$, video, document, player, state, casting, fetch: fetchMock, api: apiMock,
+		$, video, document, player, state, casting, fetch: fetchMock, api: apiMock, playbackClock,
 		location: { origin: 'https://example.test' }, playerLoading() {}, updateRouting() {},
 		playbackPosition() { return 10; }, saveProgress() {}, startPlayback() {},
 		Number, Math, Date, JSON, Object, Set, Map, Boolean, String, Promise, URL
@@ -67,13 +67,16 @@ function appFixture({ api, fetch } = {}) {
 let viewingWarningShown = false;
 let viewingBlocked = false;
 let segments = [];
+let liveFloor = 0;
 function cancelNext() {}
 function __setGeneration(value) { playGeneration = value; }
+function __setSourceSwitchPending(value) { sourceSwitchPending = value; }
 function __viewingState() { return { viewingWarningShown, viewingBlocked }; }
 ${liveSlice}
 ${quotaSlice}
 ${detachSlice}
 ${failureSlice}
+${between(appSource, 'function keepLiveFloor()', "video.addEventListener('timeupdate',")}
 ${episodeSlice}`, context);
 	context.resetViewingState();
 	return { context, nodes, video, player, state, casting, requests, seekLabel, $ };
@@ -151,6 +154,48 @@ test('native pause and seek attempts are undone only for live playback', () => {
 	const before = fixture.video.playCalls;
 	assert.equal(fixture.context.keepLivePlayback(), false);
 	assert.equal(fixture.video.playCalls, before, 'catch-up pause is left alone');
+});
+
+test('Safari native live HLS tolerates jitter and shares the snap cooldown with live-floor recovery', () => {
+	let now = 0;
+	const { context, state, video } = appFixture({ playbackClock: () => now });
+	state.live = true;
+	state.nativeHlsLive = true;
+	video.seekable.start = () => 0;
+	video.currentTime = 95;
+	context.keepLiveEdge();
+	assert.equal(video.currentTime, 95);
+	video.currentTime = 90;
+	context.keepLiveEdge();
+	assert.equal(video.currentTime, 100);
+	now = 9999;
+	video.currentTime = 90;
+	vm.runInContext('liveFloor = 100',context);
+	context.keepLiveFloor();
+	assert.equal(video.currentTime, 90);
+	now = 10000;
+	context.keepLiveEdge();
+	assert.equal(video.currentTime, 100);
+	video.currentTime = 95;
+	vm.runInContext('liveFloor = 100',context);
+	context.keepLiveFloor();
+	assert.equal(video.currentTime, 95);
+});
+
+test('hls.js keeps its two-second threshold and skips corrections during a source switch', () => {
+	const { context, state, video } = appFixture();
+	state.live = true;
+	for (let i = 0; i < 2; i++) {
+		video.currentTime = 97;
+		context.keepLiveEdge();
+		assert.equal(video.currentTime, 100);
+	}
+	context.__setSourceSwitchPending(true);
+	video.currentTime = 90;
+	context.keepLiveEdge();
+	vm.runInContext('liveFloor = 100',context);
+	context.keepLiveFloor();
+	assert.equal(video.currentTime, 90);
 });
 
 test('quota block shows the reason, releases media, disables retry and clears on reset', () => {

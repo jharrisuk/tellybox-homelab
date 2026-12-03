@@ -5,7 +5,6 @@ import express from 'express';
 import { installAppUpdates } from './app-updates.mjs';
 import { downloadOptions, downloadQuality } from './download-options.mjs';
 import { createDownloadLimit, downloadOwner } from './download-limit.mjs';
-import { createPlayAttempts } from './play-attempts.mjs';
 import { createServerHealth } from './server-health.mjs';
 import { orderedEpisodes, followingEpisode } from './episode-order.mjs';
 import { readFileSync, existsSync } from 'node:fs';
@@ -23,7 +22,6 @@ import { createActivity, createLiveSwitchMonitor, LIVE_SWITCH_POLL_MS } from './
 import { remoteAccessStatus } from './tunnel.mjs';
 import { issueCastTicket, validCastTicket, castPath } from './cast.mjs';
 import { createHomeNetwork } from './home-network.mjs';
-import { createUpstreamStatus } from './upstream-status.mjs';
 import { createLiveGuide } from './live-tv.mjs';
 import { installSeerr, mediaView } from './seerr.mjs';
 import { createGlobalSearch } from './global-search.mjs';
@@ -56,7 +54,7 @@ import { createSportSettings } from './sport-settings.mjs';
 import {createCatchup} from './catchup.mjs';
 import {createBroadcastResume} from './broadcast-resume.mjs';
 import {createCatchupPlayer} from './catchup-player.mjs';
-import { createDirectPlayer, mediaFile, createMediaDeadline, readBoundedStream, MEDIA_OPEN_TIMEOUT_MS, MEDIA_BODY_IDLE_MS, MEDIA_PLAYLIST_LIMIT_BYTES } from './dispatcharr-player.mjs';
+import { createDirectPlayer, mediaFile } from './dispatcharr-player.mjs';
 import { createDirectSessionCleanup } from './direct-session.mjs';
 import { sanitizeCapabilities } from './capabilities.mjs';
 import { createUsbExport, installUsbExport, adminAllowed } from './usb-export.mjs';
@@ -368,13 +366,8 @@ installAgentMcp(app, {
 	version: serverRelease.version,
 	audit: (event, meta) => activity.record(event, { ip: 'agent', browser: 'opencode' }, meta || {})
 });
-// One honest answer about the outside world, shared by /api/status and
-// /api/capabilities. Both upstreams track their own state already, so this
-// adds no request of its own.
-const upstreamStatus = createUpstreamStatus({ homeNetwork, dispatcharr, isLive: () => Boolean(features.live) });
 const auth = installAuth(app, {
-	installationCapabilities: {...features,playAttemptId:true,managedInstallation:process.env.HOMELAB==='1',publicOrigin:process.env.PUBLIC_ORIGIN||'',assetCdnOrigin:artworkCdnOrigin||assetCdnOrigin||''},
-	upstreamStatus,
+	installationCapabilities: {...features,managedInstallation:process.env.HOMELAB==='1',publicOrigin:process.env.PUBLIC_ORIGIN||'',assetCdnOrigin:artworkCdnOrigin||assetCdnOrigin||''},
 	audit: activity,
 	uploadLimit,playbackDefaults,pausedTimeout,accountLimits,remoteControls,serverHealth,
 	validShareOwner: shares.validOwner,
@@ -1945,7 +1938,7 @@ async function vodSource(id) {
 }
 
 app.get('/api/status', (req, res) => {
-	res.json({ connected: features.library || features.live, name: 'Tellybox HomeLab', features, upstream: upstreamStatus() });
+	res.json({ connected: features.library || features.live, name: 'Tellybox HomeLab', features });
 });
 
 app.get('/api/libraries', async (req, res) => {
@@ -2271,15 +2264,12 @@ async function sendDownload(req, res, browserEpisode = false) {
 	const controller = new AbortController();
 	const abort = () => controller.abort(); res.on('close', abort);
 	if (res.destroyed) controller.abort();
-	// The open deadline covers headers only; the body gets its own idle deadline
-	// that is re-armed per chunk inside sendMedia().
-	const guard = createMediaDeadline({ controller, res });
-	guard.open(45000);
+	const timer = setTimeout(abort, 45000);
 	try {
 		const query = new URLSearchParams({ Static: quality ? 'false' : 'true', MediaSourceId: source.Id });
 		if (quality) for (const [key,value] of Object.entries({ VideoCodec:'h264', AudioCodec:'aac', VideoBitRate:quality.bitrate-192000, AudioBitRate:192000, MaxAudioChannels:2, MaxWidth:quality.width, EnableAutoStreamCopy:false, AllowVideoStreamCopy:false, AllowAudioStreamCopy:false, PlaySessionId:encodingId, DeviceId:encodingId, Context:'Streaming' })) query.set(key, String(value));
 		const response = await fetch(new URL(`/Videos/${item.Id}/stream.${container}?${query}`, upstream), { method: req.method, redirect: 'error', signal: controller.signal, headers: { ...headers('jserver-download'), ...(range ? { Range: range } : {}) } });
-		guard.clearOpen();
+		clearTimeout(timer);
 		res.status(response.status);
 		for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges']) if (response.headers.has(name)) res.setHeader(name, response.headers.get(name));
 		if (!response.ok) { await response.body?.cancel(); return res.end(); }
@@ -2295,22 +2285,16 @@ async function sendDownload(req, res, browserEpisode = false) {
 		activity.beginDownload(encodingId, req.jserverViewer, item, { type: browserEpisode ? 'browser_download' : 'app_download',
 			offset: contentRange ? Number(contentRange[1]) : 0, totalBytes: contentRange ? Number(contentRange[2]) : Number(response.headers.get('content-length')) || 0,
 			mediaRoute: auth.isLocal(req) ? 'local' : 'remote', quality: quality?.label || 'Original file' });
-		guard.touch();
-		await sendMedia(response.body, req, res, controller.signal, bytes => activity.downloadProgress(encodingId, bytes), guard);
+		await sendMedia(response.body, req, res, controller.signal, bytes => activity.downloadProgress(encodingId, bytes));
 	} catch (error) {
-		if (guard.timedOut) {
-			// An internal deadline always ends the response, even before headers.
-			if (!res.headersSent) res.status(504).json({ error: 'The download timed out. Please retry.' });
-			else if (!res.writableEnded) res.destroy();
-		} else if (!controller.signal.aborted) {
+		if (!controller.signal.aborted) {
 			if (!res.headersSent) res.status(502).json({ error: 'Download interrupted. Please retry.' });
 			else res.destroy(error);
 		}
 	} finally {
-		guard.close();
 		finishDownload();
 		activity.endDownload(encodingId);
-		res.off('close', abort);
+		clearTimeout(timer); res.off('close', abort);
 		if (quality) await fetch(new URL('/Videos/ActiveEncodings?' + new URLSearchParams({ deviceId:encodingId, playSessionId:encodingId }), upstream), { method:'DELETE', headers:headers(), signal:AbortSignal.timeout(5000) }).catch(() => {});
 	}
 }
@@ -2348,28 +2332,7 @@ export function rewritePlaylist(text, base, session, ticket = '') {
 	}).join('\n');
 }
 
-app.post('/api/play', createPlayAttempts({
-	prepare: preparePlayback,
-	sessionFor(id) {
-		const session = sessions.get(id);
-		if (!session || session.stopping) return;
-		const lease = session.relayLeaseId && relayMediaService.leases.get(session.relayLeaseId);
-		if (session.relayLeaseId && (!lease || lease.revoked || lease.stopped)) return;
-		return { session, revision: session.playAttemptRevision, generation: lease?.generation };
-	},
-	checkReplay(req, session) {
-		const viewer = auth.viewerAccount(req.jserverViewer);
-		const current = auth.resolveApp(req);
-		if (current?.owner !== req.jserverOwner || current.role !== req.jserverApp.role || viewer.personId !== req.jserverViewer.personId) {
-			throw Object.assign(new Error('Please sign in again.'), { status: 401 });
-		}
-		remoteControls.guard(viewer, session || { itemId: req.body.id });
-		accountLimits.guard(viewer, req.body.download === true);
-		// A LAN preparation had no remote reservation. If its retry finishes
-		// on the public route, acquire for this same session before giving it out.
-		if (session && !session.download && !viewer.local && !viewer.home) sessionLimits.acquire(session.id, viewer, { admin: isAdmin(req) });
-	}
-}));
+app.post('/api/play', preparePlayback);
 async function lookupEnglish(item,{release='',fingerprint='',duration=0}={}) {
 	if(!['Movie','Episode'].includes(item.Type)||(await subtitleLookup.status()).enabled!==true)return null;
 	let series;
@@ -2380,49 +2343,6 @@ async function lookupEnglish(item,{release='',fingerprint='',duration=0}={}) {
 	return subtitleLookup.lookup({item,series,release,fingerprint,duration});
 }
 function relayClientUnsupported(req){return req.body?.relayMedia!==true;}
-// A live channel the provider will not open is a real playback failure, so it
-// gets its own counter: `failed` reports sign-in failures only and `playFailed`
-// counts these typed refusals. Exactly one entry is written per logical play
-// attempt from the route's own failure. A relay worker projects the same
-// channel-open refusal through its control boundary as a 503, so the category
-// comes from the classified worker error, never from the HTTP status alone.
-// Capacity, authentication and worker-unavailability refusals are separate
-// categories and are never recorded as a channel fault. The record holds no
-// token, upstream URL, worker text or response body, and a failing write never
-// changes the answer the viewer already received.
-function notePlayFailure(req,id,{status=502,reason='channel_unavailable',category='channel_open_refused'}={}) {
-	if(req.jserverPlayFailureNoted)return;
-	req.jserverPlayFailureNoted=true;
-	try {
-		activity.record('play_failed',req.jserverViewer||{},{itemId:String(id).slice(0,120),status,reason,category});
-	} catch { /* Activity is advisory only. */ }
-}
-// Only a live channel refusal is a channel-open refusal. The direct Dispatcharr
-// path reports it as a 502 with our own message; the relay path has already
-// classified the untrusted worker answer at the control boundary. Everything
-// else (capacity, auth, worker unavailability, protocol faults) returns null.
-function playRefusal(error,id) {
-	if(!/^dispatch-live-[a-f0-9-]{36}$/i.test(String(id||'')))return null;
-	const status=Number(error?.status);
-	if(status===502&&/could not open this channel/i.test(String(error?.message||'')))return {status:502};
-	if(error?.workerCategory==='channel')return {status:Number.isFinite(status)?status:503};
-	return null;
-}
-// A preparation can outlive the pending screen reservation (tail probes,
-// subtitle lookup, relay prepare). Refresh it while the request is alive;
-// session-limits caps the total hold so a hung preparation still expires.
-function keepScreenPending(sessionId){
-	const timer=setInterval(()=>{try{sessionLimits.refresh(sessionId);}catch{}},15000);
-	timer.unref?.();
-	return ()=>clearInterval(timer);
-}
-// Media deadlines. The defaults match the previous open timeouts; the
-// environment override exists so the route-level stall tests run in
-// milliseconds instead of minutes.
-const MEDIA_OPEN_DEADLINE_MS = Number.parseInt(process.env.MEDIA_OPEN_TIMEOUT_MS, 10) || MEDIA_OPEN_TIMEOUT_MS;
-const MEDIA_IDLE_DEADLINE_MS = Number.parseInt(process.env.MEDIA_BODY_IDLE_MS, 10) || MEDIA_BODY_IDLE_MS;
-const MEDIA_PLAYLIST_MAX_BYTES = Number.parseInt(process.env.MEDIA_PLAYLIST_LIMIT_BYTES, 10) || MEDIA_PLAYLIST_LIMIT_BYTES;
-
 async function preparePlayback(req, res) {
 	remoteControls.guard(req.jserverViewer,{itemId:req.body.id});
 	accountLimits.guard(req.jserverViewer,req.body.download===true);
@@ -2433,12 +2353,8 @@ async function preparePlayback(req, res) {
 	const sessionId=randomUUID(),download=req.body.download===true;
 	// Reserve before any asynchronous preparation. The check and insert are one
 	// synchronous step, so simultaneous requests cannot both take the last screen.
-	// The reservation stays pending until the play is published (see hold() below).
+	// The reservation stays pending until the session is committed after insertion.
 	if(!download)sessionLimits.acquire(sessionId,req.jserverViewer,{admin:isAdmin(req),pending:true});
-	// Refresh the pending reservation while the request is genuinely preparing.
-	const stopHold=download?null:keepScreenPending(sessionId);
-	// A preparation that never settles must not keep its 15 s refresh timer alive.
-	if(!download&&typeof res.on==='function')res.on('close',()=>{try{stopHold&&stopHold();}catch{}});
 	try {
 		if (download) {
 			if (!req.jserverApp) return res.sendStatus(403);
@@ -2448,36 +2364,15 @@ async function preparePlayback(req, res) {
 			try { return await preparePlaybackContent(req, res, sessionId); }
 			finally { finish([...sessions.values()].some(session => session.downloadSlot === slot) && res.writableEnded && res.statusCode < 400); }
 		}
-		let result;
-		try { result=await preparePlaybackContent(req, res, sessionId); }
-		finally { stopHold?.(); }
-		// A published session may only stay counted while a reservation is held.
-		// The pending entry can expire during a slow preparation, so re-acquire
-		// atomically; if that is refused, tear the session down (a relay lease is
-		// revoked) rather than leave it running uncounted.
-		if(sessions.has(sessionId)){
-			try {
-				await sessionLimits.hold(sessionId,req.jserverViewer,{admin:isAdmin(req),
-					onRefuse:async()=>{const session=sessions.get(sessionId);if(session)await stop(session,{relayRevoke:Boolean(session.relayLeaseId)}).catch(()=>{});}});
-			} catch (error) {
-				// The relay branches guard before publishing, so this is the rare
-				// non-relay expiry between publish and commit. The session is already
-				// torn down; there is no response left to change.
-				if(res.headersSent) return result;
-				throw error;
-			}
-		}else sessionLimits.release(sessionId);
+		const result=await preparePlaybackContent(req, res, sessionId);
+		// A validation response before playback started must not hold a screen.
+		if(sessions.has(sessionId))sessionLimits.commit(sessionId);
+		else sessionLimits.release(sessionId);
 		return result;
 	} catch (error) {
 		const session=sessions.get(sessionId);
 		if(session)await stop(session).catch(()=>{});
 		sessionLimits.release(sessionId);
-		// A worker channel-open refusal arrives as a 503 after the control
-		// boundary classified it; the direct Dispatcharr refusal is a 502 with
-		// our own message. Both are one typed channel-open record per attempt.
-		const failingId=String(req.body.id||'');
-		const refusal=playRefusal(error,failingId);
-		if(refusal)notePlayFailure(req,failingId,refusal);
 		throw error;
 	}
 }
@@ -2502,9 +2397,8 @@ async function replaceRelayPlayback(req,res,existing){
 	if(Object.hasOwn(changes,'compatibility'))existing.relayParams={...existing.relayParams,compatibility:changes.compatibility};
 	if(changes.capabilities!==undefined)existing.relayCapabilities=changes.capabilities;
 	existing.relaySessionUrl=result.url;
-	existing.playAttemptRevision=Symbol();
 	pausedPlayback.clear(existing);
-	if(Number.isFinite(Number(result.position))&&Number(result.position)>=0){const resumed=vodSessionPosition(result.position);existing.position=resumed.position;existing.positionMs=resumed.positionMs;}
+	if(Number.isFinite(Number(result.position))&&Number(result.position)>=0)existing.position=Number(result.position);
 	relayMediaService.clientHeartbeat(existing.relayLeaseId);
 	activity.update(existing.id,{method:existing.playMethod,mediaRoute:'relay',routeSource:'lease',workerId:result.workerId,replaced:true,conversionReason});
 	return res.json({session:existing.id,url:result.url,kind:'hls',live:['live','nonstop'].includes(existing.relayMode),duration:result.duration||0,
@@ -2756,11 +2650,8 @@ async function prepareCatchup(req,res,sessionId){
 	if(features.relayMedia){
 		if(relayClientUnsupported(req))throw Object.assign(Error('This app version cannot use relay media. Update the app; main media was not used as a fallback.'),{status:409,code:'RELAY_CLIENT_UNSUPPORTED'});
 		const relay=await relayMediaService.prepare({session:{id:sessionId},viewer:req.jserverViewer,itemId:item.Id,mode:'catchup',
-			params:{channelId:channel.id,item},quality,position:Math.max(0,Number(req.body.position)||0),local:auth.isLocal(req),share:Boolean(req.jserverShare),onRelease:(id,detail)=>{sessionLimits.release(id);if(sessions.get(id)?.relayLeaseId)sessions.delete(id);}});
+			params:{channelId:channel.id,item},quality,position:Math.max(0,Number(req.body.position)||0),local:auth.isLocal(req),share:Boolean(req.jserverShare),onRelease:(id,detail)=>{sessionLimits.release(id);}});
 		if(!auth.validOwner(req.jserverOwner)||res.destroyed){await relayMediaService.stop(relay.leaseId,{acknowledged:false,reason:'owner_race'});return res.sendStatus(req.jserverShare?410:401);}
-		// A screen must be held before the URL is published; revoke the lease if not.
-		await sessionLimits.hold(sessionId,req.jserverViewer,{admin:isAdmin(req),
-			onRefuse:async()=>{await relayMediaService.revoke(relay.leaseId,'screen_unavailable').catch(()=>{});}});
 		const session={id:sessionId,admin:isAdmin(req),itemId:item.Id,owner:req.jserverOwner,updated:Date.now(),position:0,kind:'hls',playMethod:relay.method||'Relay',
 			relayLeaseId:relay.leaseId,relayWorkerId:relay.workerId,mediaRoute:'relay',routeSource:'lease',resource:'',relaySessionUrl:relay.url,relayMode:'catchup',relayParams:{channelId:channel.id,item},relayQuality:quality};
 		if(req.jserverShare){session.shareToken=req.jserverShareToken;session.shareExpires=req.jserverShare.expires;}
@@ -2794,11 +2685,8 @@ async function prepareDirectChannel(req,res,sessionId) {
 		if(relayClientUnsupported(req))throw Object.assign(Error('This app version cannot use relay media. Update the app; main media was not used as a fallback.'),{status:409,code:'RELAY_CLIENT_UNSUPPORTED'});
 		const relay=await relayMediaService.prepare({session:{id:sessionId},viewer:req.jserverViewer,itemId:req.body.id,mode:channel.nonstop?'nonstop':'live',
 			params:{channelId:channel.id,compatibility:Boolean(req.body.compatibility)},quality,audioIndex:req.body.audioIndex,position:Math.max(0,Number(req.body.position)||0),local:auth.isLocal(req),share:Boolean(req.jserverShare),
-			capabilities,onRelease:(id,detail)=>{sessionLimits.release(id);if(sessions.get(id)?.relayLeaseId)sessions.delete(id);}});
+			capabilities,onRelease:(id,detail)=>{sessionLimits.release(id);}});
 		if(!auth.validOwner(req.jserverOwner)||res.destroyed){await relayMediaService.stop(relay.leaseId,{acknowledged:false,reason:'owner_race'});return res.sendStatus(req.jserverShare?410:401);}
-		// A screen must be held before the URL is published; revoke the lease if not.
-		await sessionLimits.hold(sessionId,req.jserverViewer,{admin:isAdmin(req),
-			onRefuse:async()=>{await relayMediaService.revoke(relay.leaseId,'screen_unavailable').catch(()=>{});}});
 		const session={nonstop:Boolean(channel.nonstop),live:true,id:sessionId,admin:isAdmin(req),itemId:req.body.id,owner:req.jserverOwner,updated:Date.now(),position:0,kind:'hls',playMethod:relay.method||'Relay',
 			resource:'',relayLeaseId:relay.leaseId,relayWorkerId:relay.workerId,mediaRoute:'relay',routeSource:'lease',relaySessionUrl:relay.url,
 			relayMode:channel.nonstop?'nonstop':'live',relayParams:{channelId:channel.id,compatibility:Boolean(req.body.compatibility)},relayQuality:quality,relayCapabilities:capabilities};
@@ -2875,7 +2763,7 @@ async function prepareVod(req,res,sessionId) {
 					params:recorded?{recordingId:item.RecordingId,compatibility:Boolean(req.body.compatibility)}:{type:relaySource.type,uuid:relaySource.uuid,account:relaySource.account,streamId:relaySource.streamId,provider:relaySource.provider,
 						textSubtitles:req.body.textSubtitles===true,preferEnglishSubtitles:req.body.preferEnglishSubtitles===true,compatibility:Boolean(req.body.compatibility)},
 					quality,audioIndex:req.body.audioIndex,subtitleIndex:req.body.subtitleIndex,position,local:auth.isLocal(req),share:Boolean(req.jserverShare),
-					capabilities,onRelease:(id,detail)=>{sessionLimits.release(id);if(sessions.get(id)?.relayLeaseId)sessions.delete(id);}});
+					capabilities,onRelease:(id,detail)=>{sessionLimits.release(id);}});
 				break;
 			}catch(error){
 				// manager.prepare settles and stops a failed lease itself; there is no
@@ -2885,9 +2773,6 @@ async function prepareVod(req,res,sessionId) {
 			}
 		}
 		if(!auth.validOwner(req.jserverOwner)||res.destroyed){await relayMediaService.stop(relay.leaseId,{acknowledged:false,reason:'owner_race'});return res.sendStatus(req.jserverShare?410:401);}
-		// A screen must be held before the URL is published; revoke the lease if not.
-		await sessionLimits.hold(sessionId,req.jserverViewer,{admin:isAdmin(req),
-			onRefuse:async()=>{await relayMediaService.revoke(relay.leaseId,'screen_unavailable').catch(()=>{});}});
 		// Only look up an external subtitle when the worker's own probe found no
 		// embedded English track. Explicit external selection always wins.
 		const embeddedEnglish=(relay.subtitles||[]).some(track=>/^en(g)?$/i.test(track.language||'')||/english/i.test(track.label||''));
@@ -2900,7 +2785,7 @@ async function prepareVod(req,res,sessionId) {
 			}
 		}
 		vodSourceFailures.remember(failoverKey.owner,failoverKey.itemId,source);
-		const session={id:sessionId,admin:isAdmin(req),itemId:item.Id,owner:req.jserverOwner,updated:Date.now(),...vodSessionPosition(position),kind:'hls',playMethod:relay.method||'Relay',relayLeaseId:relay.leaseId,relayWorkerId:relay.workerId,vod:true,mediaRoute:'relay',routeSource:'lease',resource:'',
+		const session={id:sessionId,admin:isAdmin(req),itemId:item.Id,owner:req.jserverOwner,updated:Date.now(),position,positionMs:position,kind:'hls',playMethod:relay.method||'Relay',relayLeaseId:relay.leaseId,relayWorkerId:relay.workerId,vod:true,mediaRoute:'relay',routeSource:'lease',resource:'',
 			relaySessionUrl:relay.url,relayMode:recorded?'recording':'vod',relayParams:recorded?{recordingId:item.RecordingId,compatibility:Boolean(req.body.compatibility)}:{type:relaySource.type,uuid:relaySource.uuid,account:relaySource.account,streamId:relaySource.streamId,provider:relaySource.provider,compatibility:Boolean(req.body.compatibility)},relayQuality:quality,relayCapabilities:capabilities};
 		const conversionReason=relayConversionReason(relay.method||'Relay',{recording:recorded});
 		if(req.jserverShare){session.shareToken=req.jserverShareToken;session.shareExpires=req.jserverShare.expires;}
@@ -2918,7 +2803,7 @@ async function prepareVod(req,res,sessionId) {
 	const direct=started.direct;
 	source=started.source;
 	if(!auth.validOwner(req.jserverOwner)||res.destroyed){await direct.stop();return res.sendStatus(401);}
-	const session={id:sessionId,admin:isAdmin(req),itemId:item.Id,owner:req.jserverOwner,updated:Date.now(),...vodSessionPosition(position),kind:'hls',playMethod:direct.method||'Transcode',direct,vod:true,quality,resource:Buffer.from('index.m3u8').toString('base64url')};
+	const session={id:sessionId,admin:isAdmin(req),itemId:item.Id,owner:req.jserverOwner,updated:Date.now(),position,positionMs:position,kind:'hls',playMethod:direct.method||'Transcode',direct,vod:true,quality,resource:Buffer.from('index.m3u8').toString('base64url')};
 	if(!recorded){
 		session.vodSourceKey=vodSourceKey(source);
 		session.vodSourceKeys=sources.map(vodSourceKey);
@@ -3025,18 +2910,14 @@ async function proxyStreamContent(req, res, session, ticket = '') {
 	const controller = new AbortController();
 	if (!session.controllers) session.controllers = new Set();
 	session.controllers.add(controller);
-	// Headers get the open deadline; the body gets a per-chunk idle deadline. A
-	// body that stops producing is aborted and the response destroyed, so the
-	// controller is always released and the idle sweep can act.
-	const guard = createMediaDeadline({ controller, res, openMs: MEDIA_OPEN_DEADLINE_MS, idleMs: MEDIA_IDLE_DEADLINE_MS });
+	const timeout = setTimeout(() => controller.abort(), 60000);
 	const abort = () => controller.abort();
 	res.on('close', abort);
-	guard.open();
 	try {
 		const requestHeaders = headers(session.device);
 		if (req.headers.range) requestHeaders.Range = req.headers.range;
 		const response = await fetch(url, { headers: requestHeaders, signal: controller.signal, redirect: 'error', method: req.method === 'HEAD' ? 'HEAD' : 'GET' });
-		guard.clearOpen();
+		clearTimeout(timeout);
 		res.status(response.status);
 		const type = response.headers.get('content-type') || 'application/octet-stream';
 		if (!response.ok && response.status !== 206) { await response.body?.cancel(); return res.send('Jellyfin could not provide this stream.'); }
@@ -3048,23 +2929,14 @@ async function proxyStreamContent(req, res, session, ticket = '') {
 		if (url.pathname.endsWith('.m3u8') || type.includes('mpegurl')) {
 			res.type('application/vnd.apple.mpegurl');
 			if (req.method === 'HEAD') return res.end();
-			// Bounded, never buffered whole: a hostile or broken upstream cannot
-			// make the server hold an unbounded playlist in memory.
-			guard.touch();
-			const playlist = await readBoundedStream(response.body, MEDIA_PLAYLIST_MAX_BYTES, () => guard.touch());
-			return res.send(rewritePlaylist(playlist.toString('utf8'), url, session, ticket));
+			return res.send(rewritePlaylist(await response.text(), url, session, ticket));
 		}
 		for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges']) if (response.headers.has(name)) res.setHeader(name, response.headers.get(name));
 		if (req.method === 'HEAD' || !response.body) return res.end();
-		guard.touch();
-		await sendMedia(response.body, req, res, controller.signal, undefined, guard);
+		await sendMedia(response.body, req, res, controller.signal);
 	} catch (error) {
-		if (guard.timedOut) {
-			// Always end the response: a client must not wait on a stalled body.
-			if (!res.headersSent) res.status(504).send('The stream timed out. Please try again.');
-			else if (!res.writableEnded) res.destroy();
-		} else if (!controller.signal.aborted && !res.headersSent) res.status(502).send('The stream was interrupted. Please try again.');
-	} finally { guard.close(); res.off('close', abort); session.controllers.delete(controller); }
+		if (!controller.signal.aborted && !res.headersSent) res.status(502).send('The stream was interrupted. Please try again.');
+	} finally { clearTimeout(timeout); res.off('close', abort); session.controllers.delete(controller); }
 }
 
 export function directStreamLink(session,resource,ticket='') {
@@ -3074,25 +2946,13 @@ export function directStreamLink(session,resource,ticket='') {
 // Client-visible media errors are JSON, bounded and free of provider URLs,
 // credentials and local internals. The player already produces user-safe text;
 // this is a final guard for any other terminal error on the media route.
-//
-// Position units: /api/play receives milliseconds (both clients) and every
-// authenticated heartbeat sends seconds. `positionMs` is the only millisecond
-// field; `position` holds seconds everywhere it is read for activity, history,
-// failover and the ended record. Both are written together at every boundary so
-// a title stopped before its first heartbeat cannot inherit the request units.
-export function vodSessionPosition(positionMs) {
-	const ms = Number(positionMs);
-	const safe = Number.isFinite(ms) && ms > 0 ? ms : 0;
-	return { position: safe / 1000, positionMs: safe };
-}
-export function sessionPositionSeconds(session) {
-	const seconds = Number(session?.position);
-	if (Number.isFinite(seconds) && seconds >= 0) return seconds;
-	const ms = Number(session?.positionMs);
-	return Number.isFinite(ms) && ms > 0 ? ms / 1000 : 0;
-}
+// The failover metadata is seconds on the wire. /api/play receives
+// milliseconds (both clients) and stores positionMs; every authenticated
+// heartbeat stores seconds. Prefer the heartbeat value once it exists.
 function vodFailoverPosition(session) {
-	return Math.round(sessionPositionSeconds(session));
+	const seconds=Number(session?.positionSeconds);
+	if(Number.isFinite(seconds)&&seconds>=0)return Math.round(seconds);
+	return Math.round(Math.max(0,Number(session?.positionMs??session?.position)||0)/1000);
 }
 function boundedMediaError(error) {
 	const text=String(error?.message||'The stream was interrupted. Please try again.')
@@ -3154,7 +3014,7 @@ async function proxyDirectStream(req,res,session,ticket) {
 	finally{res.off('close',abort);session.controllers.delete(controller);}
 }
 
-async function sendMedia(body, req, res, signal, onBytes, guard) {
+async function sendMedia(body, req, res, signal, onBytes) {
 	const source = Readable.fromWeb(body);
 	const session = sessions.get(req.params.session);
 	async function* progress(stream) {
@@ -3167,9 +3027,6 @@ async function sendMedia(body, req, res, signal, onBytes, guard) {
 	// Inspect the actual entry point for each request. A home IP through Oracle still
 	// uses internet upload; LAN cast receivers and opted-in local streams do not.
 	async function* checked(){for await(const chunk of source){
-		// Re-arm the body-idle deadline on every chunk: a stalled upstream aborts
-		// instead of holding the transfer and its session controller forever.
-		guard?.touch();
 		remoteControls.guard(session?.viewer||req.jserverViewer,session);
 		accountLimits.guard(session?.viewer||req.jserverViewer,Boolean(session?.download||onBytes));
 		if(session&&!session.download){sessionLimits.media(session.id,session.viewer,{admin:session.admin||isAdmin(req)});accountLimits.media(session.id,session.viewer);}
@@ -3191,7 +3048,7 @@ async function report(session, action, values = {}) {
 	return jelly(`/Sessions/Playing${action === 'start' ? '' : '/' + (action === 'stop' ? 'Stopped' : 'Progress')}`, {
 		method: 'POST', device: session.device,
 		body: { ItemId: session.itemId, MediaSourceId: session.mediaSourceId, PlaySessionId: session.playSessionId,
-			PositionTicks: Math.round(sessionPositionSeconds(session) * 1e7), PlayMethod: session.playMethod, CanSeek: true, IsPaused: Boolean(values.paused), IsMuted: Boolean(values.muted), VolumeLevel: 100 }
+			PositionTicks: Math.round(session.position * 1e7), PlayMethod: session.playMethod, CanSeek: true, IsPaused: Boolean(values.paused), IsMuted: Boolean(values.muted), VolumeLevel: 100 }
 	});
 }
 
@@ -3205,39 +3062,24 @@ async function stop(session, { relayRevoke = false } = {}) {
 		return session.stopping;
 	}
 	pausedPlayback.clear(session);
-	// A relay session's screen slot belongs to the relay manager from prepare's
-	// onRelease wiring: the manager releases it when the worker acknowledges the
-	// stop/revoke, or when the grant/tombstone expires. Releasing it here could
-	// admit a replacement while the worker still holds a valid grant, so both a
-	// relay revoke and a relay stop leave the slot to the manager. Every other
-	// stop releases now. relayScreenHeld() is true while the manager still holds
-	// the lease (an unacknowledged stop/revoke tombstone awaiting expiry).
-	const relayScreenHeld = () => Boolean(session.relayLeaseId) && relayMediaService.leases.has(session.relayLeaseId);
-	if (!relayRevoke && !session.relayLeaseId) sessionLimits.release(session.id);
+	// A relay revoke keeps the screen slot as a tombstone until the worker
+	// acknowledges the stop or the tombstone expires. Every other stop releases now.
+	if (!relayRevoke) sessionLimits.release(session.id);
 	session.stopping = (async () => {
 	clearTimeout(session.warmTimer);
 	for (const controller of session.controllers || []) controller.abort();
-	activity.update(session.id, { state: 'ended', position: sessionPositionSeconds(session) });
+	activity.update(session.id, { state: 'ended', position: session.position });
 	if(session.relayLeaseId){
-		// The manager settles from the worker's observed acknowledgement; the
-		// acknowledged flag below is only this caller's claim and never upgrades it.
 		if(relayRevoke){session.relayRevoked=true;await relayMediaService.revoke(session.relayLeaseId,'owner_revoked');}
 		else await relayMediaService.stop(session.relayLeaseId,{acknowledged:true,reason:'client_stop'});
-		accountLimits.end(session.id);
-		// An acknowledged stop/revoke already fired onRelease: the screen is
-		// released and this session entry removed. An unacknowledged one leaves a
-		// tombstone in the manager that keeps owning the screen; this entry must
-		// stay until then, or sessionLimits.tick() would sweep the held slot as an
-		// orphan. onRelease completes the removal at acknowledgement or expiry.
-		if(!relayScreenHeld())sessions.delete(session.id);
-		return;
+		accountLimits.end(session.id);sessions.delete(session.id);return;
 	}
 	await Promise.allSettled([
 		report(session, 'stop'),
 		jelly(`/Videos/ActiveEncodings?DeviceId=${session.device}&PlaySessionId=${session.playSessionId}`, { method: 'DELETE', device: session.device }),
 		...(session.liveStreamId ? [jelly('/LiveStreams/Close?' + new URLSearchParams({ liveStreamId: session.liveStreamId }), { method: 'POST', device: session.device })] : [])
 	]);
-	})().then(() => { accountLimits.end(session.id); if (!session.relayLeaseId) sessionLimits.release(session.id); if (!relayScreenHeld()) sessions.delete(session.id); if (session.downloadSlot) downloadLimit.release(session.downloadSlot.key, session.downloadSlot.id); }).catch(error => { if (!relayScreenHeld()) sessionLimits.release(session.id); session.stopping = null; throw error; });
+	})().then(() => { accountLimits.end(session.id);sessionLimits.release(session.id);sessions.delete(session.id); if (session.downloadSlot) downloadLimit.release(session.downloadSlot.key, session.downloadSlot.id); }).catch(error => { sessionLimits.release(session.id); session.stopping = null; throw error; });
 	return session.stopping;
 }
 
@@ -3249,7 +3091,7 @@ function terminalStop(session, code, message) {
 	if (!session || pausedStops.has(session.id) || session.stopping) return;
 	pausedStops.set(session.id, {
 		owner: session.owner,
-		position: sessionPositionSeconds(session),
+		position: Number(session.position) || 0,
 		at: Date.now(),
 		code,
 		message
@@ -3269,9 +3111,7 @@ async function updateSession(req, res) {
 	if (session.stopping) { await session.stopping; return res.sendStatus(204); }
 	if(req.body.action!=='stop'){remoteControls.guard(session.viewer,session);accountLimits.guard(session.viewer,Boolean(session.download));}
 	session.updated = Date.now();
-	// Authenticated heartbeats send seconds: `position` stays seconds and only
-	// `positionMs` carries the equivalent milliseconds.
-	if (Number.isFinite(req.body.position)) { session.position = Math.max(0, req.body.position); session.positionMs = session.position * 1000; }
+	if (Number.isFinite(req.body.position)) { session.position = Math.max(0, req.body.position); session.positionSeconds = session.position; }
 	session.direct?.touch?.(Boolean(req.body.paused));
 	// Stop always wins. It must not touch the screen reservation (which may have
 	// expired or moved while the session was open). stop() aborts controllers and
@@ -3294,7 +3134,7 @@ async function updateSession(req, res) {
 	const fallback = ['disabled', 'away', 'unreachable', 'playback-failed', 'lan_ok', 'lan_timeout', 'lan_refused', 'lan_instance_mismatch', 'lan_origin_rejected', 'remote_only'].includes(req.body.localFallback) ? req.body.localFallback : undefined;
 	if (session.viewer && req.jserverViewer?.client) session.viewer.client = req.jserverViewer.client;
 	if (session.viewer && req.jserverViewer?.appMarkers) session.viewer.appMarkers = req.jserverViewer.appMarkers;
-	activity.update(session.id, { position: sessionPositionSeconds(session), heartbeat: true, ...(req.jserverViewer?.client ? { client: req.jserverViewer.client } : {}), ...(req.jserverViewer?.appMarkers ? { appMarkers: req.jserverViewer.appMarkers } : {}), rate: req.body.rate, state: req.body.buffering ? 'buffering' : req.body.paused ? 'paused' : 'playing', ...(fallback ? { localFallback: fallback } : {}) });
+	activity.update(session.id, { position: session.position, heartbeat: true, ...(req.jserverViewer?.client ? { client: req.jserverViewer.client } : {}), ...(req.jserverViewer?.appMarkers ? { appMarkers: req.jserverViewer.appMarkers } : {}), rate: req.body.rate, state: req.body.buffering ? 'buffering' : req.body.paused ? 'paused' : 'playing', ...(fallback ? { localFallback: fallback } : {}) });
 	if (['start', 'progress'].includes(req.body.action)) await report(session, req.body.action, req.body);
 	// A relay reconnect is a normal heartbeat, not an error. The worker reports
 	// it through the lease so the player can show its overlay without ending the

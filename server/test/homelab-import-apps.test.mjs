@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, lstat, utimes } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -78,21 +78,4 @@ test('an existing import lock prevents concurrent publication', async t => {
 	const f = await fixture(t); await mkdir(path.join(f.config, '.public-app-import.lock'));
 	await assert.rejects(importPublicApps(f.stage, f.config), { code: 'EEXIST' });
 	await assert.rejects(readFile(path.join(f.output, 'latest.json')), { code: 'ENOENT' });
-});
-
-test('a lock left behind by a dead import is reclaimed and then released', async t => {
-	const f = await fixture(t), lock = path.join(f.config, '.public-app-import.lock');
-	await mkdir(lock); await writeFile(path.join(lock, 'pid'), '999999999\n');
-	assert.equal((await importPublicApps(f.stage, f.config)).version, '0.30.0');
-	await assert.rejects(lstat(lock), { code: 'ENOENT' });
-	assert.equal(JSON.parse(await readFile(path.join(f.output, 'latest.json'), 'utf8')).tv.versionCode, 65);
-});
-
-test('a lock directory older than any real import is reclaimed', async t => {
-	const f = await fixture(t), lock = path.join(f.config, '.public-app-import.lock');
-	await mkdir(lock);
-	const stale = new Date(Date.now() - 11 * 60 * 1000);
-	await utimes(lock, stale, stale);
-	assert.equal((await importPublicApps(f.stage, f.config)).edition, 'public');
-	await assert.rejects(lstat(lock), { code: 'ENOENT' });
 });
