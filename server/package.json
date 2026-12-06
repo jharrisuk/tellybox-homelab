@@ -1,0 +1,16 @@
+{
+  "name": "tellybox-homelab",
+  "version": "0.26.116",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node homelab/launch.mjs",
+    "test": "node --test test/*.test.mjs",
+    "check:fullscreen": "node test/web-fullscreen-browser.mjs"
+  },
+  "dependencies": {
+    "express": "5.1.0",
+    "hls.js": "1.6.13",
+    "sax": "1.4.1"
+  }
+}
