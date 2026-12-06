@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head><script src="/admin-nav.js"></script>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width,initial-scale=1">
+	<meta name="theme-color" content="#101310">
+	<title>Tellybox - Your home</title>
+	<link rel="icon" href="/icon.svg" type="image/svg+xml">
+	<link rel="stylesheet" href="/style.css?v=20261122z">
+	<link rel="stylesheet" href="/home-124.css">
+	<script>
+		(() => {
+			try {
+				const params = new URLSearchParams(location.search);
+				if (location.pathname === '/' && !params.get('view') && !params.get('item')) document.documentElement.classList.add('home-pending');
+			} catch {}
+		})();
+	</script>
+	<script src="/loading-gate.js" defer></script>
+	<script src="/autoplay.js" defer></script>
+	<script src="/episode-flow.js" defer></script>
+	<script src="/visitor-ui.js" defer></script>
+	<script src="/coming-calendar.js" defer></script>
+	<script src="/navigation.js?v=20261202" defer></script>
+	<script src="/taste.js" defer></script>
+	<script src="/playback-warning.js" defer></script>
+	<script src="/playback-tuning.js" defer></script>
+	<script src="/artwork-fallback.js" defer></script>
+	<script src="/source-label.js" defer></script>
+	<script src="/still-watching.js" defer></script>
+	<script src="/app.js?v=20261122z" defer></script>
+	<script src="/connection-status.js" defer></script>
+	<script src="/server-version.js" defer></script>
+</head>
+<body>
+	<div id="bootOverlay" class="boot-overlay" role="status" aria-live="polite" aria-busy="true">
+		<div class="boot-overlay-mark"><img src="/tellybox-wordmark.png" alt=""></div>
+		<p class="boot-overlay-text">Loading your library...</p>
+		<button class="button secondary boot-overlay-retry" id="bootRetry" type="button" hidden>Try again</button>
+	</div>
+	<header class="topbar">
+		<a class="brand" href="/" aria-label="Tellybox home"><img class="brand-logo" src="/tellybox-wordmark.png" alt="Tellybox"></a>
+		<button class="menu-toggle" id="menuToggle" aria-controls="siteNavigation" aria-expanded="false"><span class="menu-icon" aria-hidden="true">☰</span><span>Menu</span></button>
+		<div id="siteNavigation" class="navigation-panel">
+			<nav id="nav" aria-label="Primary"><a class="nav-item active" href="/" aria-current="page">Home</a><a class="nav-item" href="/discover">Discover</a><a class="nav-item nav-coming" href="/coming-soon">Coming soon</a><a class="nav-item" href="/?view=movies">Films</a><a class="nav-item" href="/?view=tvshows">Series</a><a class="nav-item" href="/?view=livetv">Live TV</a><a class="nav-item" href="/?view=nonstop">24/7</a><a class="nav-item" href="/?view=recordings">Recordings</a><a class="nav-item" href="/search">Search</a><a class="nav-item" href="/activity" hidden>Activity</a></nav>
+			<div class="account-actions"><a href="/settings" id="remoteSettings" hidden>Settings</a><button class="button quiet" id="signOut" hidden>Sign out</button></div>
+		</div>
+	</header>
+	<main>
+		<section id="localRouting" class="local-routing" aria-label="Streaming connection" hidden>
+			<span id="localRoutingStatus" role="status"></span>
+			<button id="localRoutingButton" class="button quiet">Use local streaming</button>
+			<a id="localSiteLink" hidden>Open local site</a>
+		</section>
+		<section id="homeFeed" class="home-landing" aria-labelledby="homeFeedTitle" hidden>
+			<header class="home-landing-heading">
+				<div>
+					<h1 id="homeFeedTitle">Your Tellybox</h1>
+				</div>
+				<p class="home-landing-strap">Pick up where you left off, or find something new.</p>
+			</header>
+			<p id="homeFeedStatus" class="status home-status sr-only" role="status" aria-live="polite"></p>
+			<div id="homeRows"></div>
+			<div id="homeDiscovery" hidden></div>
+		</section>
+		<section id="homeBrowse" class="home-discovery" aria-labelledby="homeDiscoveryTitle" hidden>
+			<h2 id="homeDiscoveryTitle">Find something to watch</h2>
+			<nav class="home-discovery-links" aria-label="Browse Tellybox">
+				<a href="/?view=movies">Films</a>
+				<a href="/?view=tvshows">Series</a>
+				<a href="/discover">Discover</a>
+				<a href="/search">Search</a>
+			</nav>
+			<p class="home-discovery-more"><a href="/?view=all">Browse the full collection</a></p>
+		</section>
+		<section class="collection" id="collectionView" aria-labelledby="collectionTitle">
+			<div class="collection-toolbar">
+				<div><p class="eyebrow">SOMETHING FOR EVERYONE</p><h2 id="collectionTitle">The collection <span id="count"></span></h2></div>
+				<div class="tools"><label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Find a film, show or episode..." aria-label="Search the collection"></label><label><span class="sr-only">Where to watch</span><select id="source"><option value="">Local &amp; streamed</option><option value="local">On this server</option><option value="streamed">Streamed catalogue</option></select></label><label><span class="sr-only">Sort collection</span><select id="sort"><option value="new">Recently added</option><option value="release">Release date · newest</option><option value="az">A–Z</option><option value="rating">Top rated</option><option value="imdb">IMDb rating</option><option value="rotten">Rotten Tomatoes rating</option><option value="tmdb">TMDB rating</option></select></label></div>
+			</div>
+			<label class="library-category" id="genreLabel">Category <select id="genre"><option value="">All categories</option></select></label>
+			<div class="filters" id="filters"><button class="chip active" data-type="all">Everything</button><button class="chip" data-type="movies">Films</button><button class="chip" data-type="tvshows">Series</button><button class="chip" data-type="favourites">★ Favourites</button></div>
+			<div id="favouriteViewTools" class="favourite-view-tools" hidden></div>
+			<p id="status" class="status" role="status">Connecting to the collection...</p>
+			<div id="channelGroups" class="channel-groups" aria-label="Channel groups" hidden></div>
+			<a id="searchEverywhere" class="button secondary" hidden>Search everywhere · add missing titles</a>
+			<div class="grid" id="grid"></div>
+			<section id="recordingsView" aria-label="Recordings" hidden>
+				<div class="recordings-toolbar"><p>Saved by your recorder. Choose a programme in the TV guide to record it.</p><button id="refreshRecordings" class="button secondary">↻ Refresh recordings</button></div>
+				<div id="recordingFilters" class="filters" aria-label="Recording status"><button class="chip active" data-recording-filter="all">All</button><button class="chip" data-recording-filter="completed">Ready to watch</button><button class="chip" data-recording-filter="scheduled">Scheduled</button><button class="chip" data-recording-filter="recording">Recording now</button></div>
+				<div id="recordingsList" class="recordings-list"></div>
+				<div id="olderRecordings" class="recordings-toolbar"></div>
+			</section>
+			<details id="liveSportToday" class="live-sport-today" hidden>
+				<summary><span>Sport on TV</span><span id="liveSportSummary" role="status"></span></summary>
+				<div id="liveSportList" class="live-sport-list"></div>
+			</details>
+			<section id="liveGuide" aria-label="Live TV guide" hidden>
+				<div class="guide-toolbar"><p id="guideSummary" role="status"></p><button class="button quiet" id="onlyFavourites" aria-pressed="false">☆ All channels</button><button class="button quiet" id="catchupGuide">Catch up</button><button class="button quiet" id="refreshGuide">↻ Refresh guide</button></div>
+				<div hidden class="guide-head" aria-hidden="true"><span>CHANNEL</span><span>ON NOW</span><span>UP NEXT</span><span></span></div>
+				<div id="guideRows" class="guide-rows"></div>
+				<p class="guide-note">Times are local to your device. Select a programme for details and the next 24 hours.</p><p id="guideFreshness" class="guide-note" role="status"></p>
+			</section>
+			<div class="more"><button class="button secondary" id="loadMore" hidden>Show more</button></div>
+		</section>
+	</main>
+	<footer id="siteFooter"><a class="brand footer-brand" href="/">Telly<span class="brand-server">box</span></a><p>A little nostalgia. A lot to watch.</p><a class="credits-link" href="/legal.html">Credits &amp; licences</a><span data-server-version hidden></span></footer>
+	<dialog id="details" aria-labelledby="detailsTitle"><button class="close" id="closeDetails" aria-label="Close details">×</button><div id="detailsBody"></div></dialog>
+	<dialog id="player" aria-labelledby="playerTitle">
+		<div class="player-header"><div class="player-heading"><img id="playerChannelLogo" class="player-channel-logo" alt="" hidden><div><p class="eyebrow">NOW PLAYING ON TELLYBOX</p><h2 id="playerTitle"></h2></div></div><button class="close" id="closePlayer" aria-label="Stop playback and close">×</button></div>
+		<div class="video-stage"><video id="video" controls playsinline preload="metadata"></video>
+			<div id="liveControls" class="live-controls" hidden><span class="live-badge"><span aria-hidden="true">●</span> LIVE</span><button type="button" id="livePlay" class="live-button">Play live</button><button type="button" id="liveMute" class="live-button" aria-pressed="false">Mute</button><button type="button" id="liveFullscreen" class="live-button">Fullscreen</button></div>
+			<div id="playerLoading" class="brand-loading player-loading" role="status" aria-label="Loading video" hidden><img src="/tellybox-mark.svg" alt=""><span class="loading-dots" aria-hidden="true"><span class="loading-dot"></span><span class="loading-dot"></span><span class="loading-dot"></span></span></div></div>
+		<p id="playerStatus" role="status">Preparing your stream...</p>
+		<section id="playbackTrouble" class="playback-trouble" role="alert" hidden>
+			<p id="playbackTroubleMessage">Playback is struggling. This may be a slow connection or a temporary stream issue. Try again or choose a lower quality.</p>
+			<div class="playback-trouble-actions">
+				<button type="button" class="button secondary" id="troubleRetry">Try again</button>
+				<button type="button" class="button secondary" id="troubleLower">Lower quality</button>
+				<button type="button" class="button quiet" id="troubleDismiss">Dismiss</button>
+				<button type="button" class="button quiet" id="troubleBack">Back</button>
+			</div>
+		</section>
+		<p id="viewingNotice" class="player-note viewing-notice" role="status" hidden></p>
+		<section id="viewingBlocked" class="viewing-blocked" role="alert" hidden><p id="viewingBlockedMessage"></p><button type="button" class="button primary" id="viewingBlockedBack">Back to browsing</button></section>
+		<section id="stillWatching" class="viewing-blocked" role="alertdialog" aria-modal="true" aria-labelledby="stillWatchingTitle" aria-describedby="stillWatchingDetail" hidden>
+			<p class="eyebrow">ARE YOU STILL WATCHING?</p>
+			<h2 id="stillWatchingTitle">Still watching?</h2>
+			<p id="stillWatchingDetail">Playback will stop in <span id="stillWatchingSeconds" aria-live="off">60</span> seconds unless you choose Keep watching.</p>
+			<div class="playback-trouble-actions">
+				<button type="button" class="button primary" id="stillWatchingKeep">Keep watching</button>
+				<button type="button" class="button secondary" id="stillWatchingStop">Stop watching</button>
+			</div>
+		</section>
+		<button id="skipIntro" class="button secondary skip-intro" type="button" hidden>Skip intro</button>
+		<div id="upNext" class="up-next" hidden></div>
+		<button id="previousChannel" class="button secondary" hidden>Previous channel</button>
+		<p id="streamRoute" class="player-note" role="status"></p>
+		<div class="cast-panel">
+			<button class="button secondary" id="castButton" disabled><svg width="20" height="18" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M21 3H3a2 2 0 0 0-2 2v3h2V5h18v14h-7v2h7a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2ZM1 18v3h3a3 3 0 0 0-3-3Zm0-4v2a5 5 0 0 1 5 5h2a7 7 0 0 0-7-7Zm0-4v2a9 9 0 0 1 9 9h2A11 11 0 0 0 1 10Z"/></svg> Cast to TV</button>
+			<p id="castStatus" role="status">Google Cast · phone and TV must be on the same Wi-Fi.</p>
+			<a id="castSecureLink" hidden target="_blank" rel="noopener">Open secure Tellybox for casting →</a>
+			<div id="castControls" hidden>
+				<button class="button secondary" id="castPause">Pause TV</button>
+				<label class="cast-seek">Position <input id="castSeek" type="range" min="0" max="100" value="0" step="1" aria-label="TV playback position"><span id="castTime"></span></label>
+				<button class="button quiet" id="castStop">Watch here instead</button>
+			</div>
+		</div>
+		<div class="player-settings">
+			<label>Quality<select id="quality"><option value="20000000">Auto · up to 20 Mbps</option><option value="80000000">High · up to 80 Mbps</option><option value="8000000">Lower · up to 8 Mbps</option><option value="4000000">Light · up to 4 Mbps</option><option value="2000000">Lightest · up to 2 Mbps</option></select></label>
+			<label>Audio<select id="audioTrack"><option value="">Default</option></select></label>
+			<label>Subtitles<select id="subtitleTrack"><option value="-1">Off</option></select></label>
+			<button class="button secondary" id="retryPlain" hidden>Try again</button>
+			<button class="button secondary" id="retryPlayer">Try compatibility mode</button>
+		</div>
+		<p class="player-note">Progress is remembered in this browser. Guests can watch independently.</p>
+		<label class="browser-preference"><input id="autoNext" type="checkbox"> Play the next episode after a 10-second countdown</label>
+		<label class="browser-preference"><input id="defaultEnglish" type="checkbox"> Start videos with English subtitles</label>
+		<p class="player-note browser-preference-note">Changing these saves a choice for this browser. Use Watching settings to follow the server default again.</p>
+	</dialog>
+</body>
+</html>
