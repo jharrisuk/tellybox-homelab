@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+	<meta name="robots" content="noindex,nofollow"><meta name="theme-color" content="#101510">
+	<title>Tellybox HomeLab · Setup</title>
+	<link rel="stylesheet" href="/setup.css?v=20261206a"><script src="/setup.js?v=20261206a" type="module"></script>
+	<script src="/server-version.js" defer></script>
+</head>
+<body>
+	<header><a class="brand" href="/">Telly<span>box</span><small>HOMELAB</small></a><span class="pill">Installation settings</span></header>
+	<main>
+		<section id="signIn" class="welcome">
+			<p class="eyebrow">YOUR HOME. YOUR SETUP.</p><h1>Make it yours.</h1><p class="intro">Connect the services you use. Leave the rest switched off.</p>
+			<form id="loginForm" class="panel login">
+				<h2 id="loginTitle">Open installation settings</h2>
+				<label id="bootstrapLabel" hidden>First setup code<input id="bootstrap" autocomplete="off" spellcheck="false"><small>Read private/bootstrap.json on the server. This code can be used once.</small></label>
+				<label>Administrator password<input id="password" type="password" autocomplete="current-password" minlength="12" maxlength="200" required><small>At least 12 characters. Separate from viewing access.</small></label>
+				<button class="primary" type="submit">Continue <span aria-hidden="true">→</span></button>
+			</form>
+		</section>
+		<div id="settings" hidden>
+			<div class="page-heading"><div><p class="eyebrow">INSTALLATION</p><h1>Your Tellybox.</h1><p class="intro">Enable what you want. Leave the rest switched off.</p></div><button id="logout" class="quiet">Sign out</button></div>
+			<div class="notice" id="runtime" role="status"></div>
+			<section class="integration-section" id="coreIntegrations" aria-label="Core services">
+				<h2>Core services</h2>
+				<div id="integrations"></div>
+			</section>
+			<section class="integration-section optional-addons" id="optionalIntegrations">
+				<h2>Optional add-ons</h2>
+				<div id="optionalGroups">
+				<details class="service service-row" id="qbittorrentPanel" data-enabled="false">
+					<summary class="service-row-heading">
+						<span class="service-row-title"><strong>qBittorrent</strong><span class="service-row-description">Download statistics from qBittorrent</span></span>
+						<span class="service-state" id="qbittorrentState">Not configured</span>
+						<svg class="service-chevron" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"></path></svg>
+					</summary>
+					<div class="service-row-body">
+						<p>Connect the qBittorrent WebUI to show aggregate download statistics. Monitoring is read-only; removing a torrent is a separate confirmed action on the Activity downloads page.</p>
+						<div id="qbittorrentStatus" class="relay-health" role="status" aria-live="polite">Checking qBittorrent...</div>
+						<form id="qbittorrentForm" autocomplete="off">
+							<div class="fields">
+								<label>WebUI address<input name="url" type="url" inputmode="url" placeholder="http://192.168.1.10:8080" maxlength="2048"><small>Include http:// or https:// and the port. Do not put a username or password in this address.</small></label>
+								<label>WebUI username<input name="username" autocomplete="username" maxlength="200"><small>Leave blank to keep the saved username.</small></label>
+								<label>WebUI password<input name="password" type="password" autocomplete="new-password" maxlength="1000"><small>Leave blank to keep the saved password. It is never shown again.</small></label>
+								<label>Refresh while visible (seconds)<input name="pollSeconds" type="number" min="15" max="30" step="1" inputmode="numeric" value="20"><small>Between 15 and 30 seconds.</small></label>
+								<label>Needs attention after no progress (minutes)<input name="stalledMinutes" type="number" min="10" max="180" step="1" inputmode="numeric" value="30"><small>Between 10 and 180 minutes.</small></label>
+							</div>
+							<label><input name="enabled" type="checkbox"> Monitor qBittorrent. When off, no request is made.</label>
+							<div class="relay-actions">
+								<button type="submit" class="primary">Save qBittorrent settings</button>
+								<button type="button" id="qbittorrentTest">Test connection</button>
+								<button type="button" id="qbittorrentRemove" class="quiet">Remove saved connection</button>
+							</div>
+							<p id="qbittorrentMessage" class="test-result" role="status"></p>
+						</form>
+						<p>Completed downloads are not the same as imported or playable titles. A finished qBittorrent transfer only means the download finished.</p>
+					</div>
+				</details>
+				<details class="service service-row" id="homeAssistantPanel" data-enabled="false">
+					<summary class="service-row-heading">
+						<span class="service-row-title"><strong>Home Assistant</strong><span class="service-row-description">Read-only server and stream statistics</span></span>
+						<span class="service-state" id="homeAssistantState">Not set up</span>
+						<svg class="service-chevron" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"></path></svg>
+					</summary>
+					<div class="service-row-body">
+						<p>Connect a read-only Home Assistant custom integration. It reads aggregate stream, download, upload and server health numbers. It cannot control playback or read titles, accounts or addresses.</p>
+						<div id="homeAssistantStatus" class="relay-health" role="status" aria-live="polite"></div>
+						<div class="relay-actions">
+							<button id="homeAssistantCreate" type="button">Create token</button>
+							<button id="homeAssistantRotate" type="button">Rotate token</button>
+							<button id="homeAssistantRevoke" type="button">Revoke token</button>
+						</div>
+						<div id="homeAssistantTokenBox" hidden>
+							<h3>New token</h3>
+							<p>Copy this now. It is shown only once and cannot be recovered.</p>
+							<div class="token-row"><input id="homeAssistantToken" readonly autocomplete="off" spellcheck="false"><button id="homeAssistantCopy" type="button">Copy</button></div>
+						</div>
+						<p id="homeAssistantMessage" role="status" aria-live="polite"></p>
+					</div>
+				</details>
+				<details class="service service-row" id="agentPanel" data-enabled="false">
+					<summary class="service-row-heading">
+						<span class="service-row-title"><strong>Ask Tellybox</strong><span class="service-row-description" id="agentDescription">Optional OpenCode assistant · DeepSeek Flash</span></span>
+						<span class="service-state" id="agentState">Not set up</span>
+						<svg class="service-chevron" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"></path></svg>
+					</summary>
+					<div class="service-row-body">
+						<p>A local OpenCode assistant. Administrators can ask it to check the stack; viewers get read-only answers. It cannot push to git. Off by default.</p>
+						<div id="agentStatus" class="relay-health" role="status" aria-live="polite">Checking the assistant...</div>
+						<label><input id="agentEnabled" type="checkbox"> Enable the assistant. No model calls are made until this is on.</label>
+						<p class="auth-note">Model <strong id="agentModel">deepseek/deepseek-flash</strong> · Runtime <span id="agentRuntime">checking</span> · Key <span id="agentKey">checking</span></p>
+						<div class="relay-actions">
+							<button id="agentSave" class="primary" type="button">Save assistant setting</button>
+							<button id="agentTest" type="button">Test connection</button>
+						</div>
+						<p id="agentMessage" class="test-result" role="status"></p>
+					</div>
+				</details>
+				</div>
+			</section>
+			<section class="panel" id="relayPanel">
+				<p class="eyebrow">REMOTE VIEWING</p><h2>Your relay</h2>
+				<div id="relayHealth" class="relay-health" role="status" aria-live="polite"></div>
+				<button id="relayHealthCheck" class="quiet" type="button">Refresh status</button>
+				<details id="relaySetup"><summary>Set up a new relay</summary>
+					<p>For a fresh Ubuntu 24.04 server. Existing relays do not need to be installed again.</p>
+					<form id="relayForm"><div class="fields">
+						<label>Relay SSH address<input name="sshHost" required placeholder="Server IP or hostname"></label>
+						<label>SSH username<input name="sshUser" required placeholder="ubuntu"></label>
+						<label>SSH port<input name="sshPort" type="number" min="1" max="65535" value="22" required></label>
+						<label>Public viewing hostname<input name="hostname" required placeholder="watch.example.com"></label>
+						<label>Home server’s Tailscale IP<input name="homeTailscaleIp" required placeholder="100.x.x.x"></label>
+						<label>Dedicated private SSH key<input id="relayKey" type="file"><small>Saved only in this installation’s private volume. Use a dedicated key; leave empty to keep it.</small></label>
+					</div><label>Verified known-hosts entry<textarea name="knownHosts" rows="3" spellcheck="false" placeholder="server-address ssh-ed25519 AAAA…"></textarea><small>Verify the host fingerprint through the provider’s console first. Never accept an unverified key. Leave empty to keep the saved entry.</small></label>
+					<button type="submit">Save relay connection</button><span id="relaySaved" class="test-result"></span>
+					</form>
+				<div class="relay-actions"><button id="relayCheck" type="button">Check connection</button><button id="relayPrepareWorker" type="button">Prepare private worker connectivity</button><button id="relayPlan" type="button">Review setup</button></div>
+				<div id="relayReview" hidden><h3>Review the changes</h3><div id="relayPlanText"></div><label>Confirm the public hostname<input id="relayConfirm" autocomplete="off" spellcheck="false"></label><button class="primary" id="relayInstall" type="button">Set up this relay</button></div>
+				<p id="relayStatus" role="status"></p><pre id="relayOutput" hidden></pre>
+				</details>
+				<section id="relayMediaPanel" class="relay-media">
+					<p class="eyebrow">OPTIONAL</p><h3>Relay media worker</h3>
+					<div id="relayMediaStatus" class="relay-health" role="status" aria-live="polite"></div>
+					<p>Dispatcharr media can play directly from the relay. Main keeps accounts, catalogue, limits and revocation. Existing Caddy-only relays are unchanged until you register and approve a worker.</p>
+					<div class="relay-actions"><button id="relayMediaEnrol" type="button">Create one-time enrolment</button><button id="relayMediaApprove" type="button">Approve worker</button><button id="relayMediaRevoke" class="quiet" type="button">Revoke worker</button><button id="relayMediaDeploy" class="quiet" type="button">Show isolated deployment scripts</button></div>
+					<p id="relayMediaMessage" role="status"></p><pre id="relayMediaToken" hidden></pre>
+				</section>
+			</section>
+			<form id="configuration">
+				<section class="panel notifications"><h2>Administrator notifications</h2>
+					<label>Notification provider<select id="notificationMode"><option value="off">Off</option><option value="standard">Standard Tellybox HomeLab</option><option value="custom">Custom Firebase</option></select></label>
+					<p id="notificationHint"></p><div id="customNotifications" hidden></div>
+				</section>
+				<section class="panel" id="appDownloads">
+					<h2>App downloads</h2><p>Choose which Android phone and TV apps this installation offers.</p>
+					<label>Apps for this installation<select id="appEdition"><option value="public">HomeLab apps</option><option value="personal">Custom apps</option></select></label>
+					<p id="appEditionHint">Official HomeLab apps ask for your server address. App updates come directly from the Tellybox publisher.</p>
+					<label id="appPackageLabel" hidden>Android package name<input id="appPackage" placeholder="com.example.myapp" autocomplete="off" spellcheck="false"><small>Must match both APKs you publish on this installation. No custom apps or credentials are supplied.</small></label>
+				</section>
+				<section class="panel network"><h2>Addresses &amp; local access</h2><p>Use addresses reachable from this installation. Leave remote settings blank for a home-only setup.</p><div id="networkFields" class="fields"></div></section>
+				<details class="panel"><summary>How remote access fits together</summary><div id="infrastructure"></div></details>
+				<div class="savebar"><span id="saveStatus">Changes take effect when you apply them.</span><button type="submit" class="primary">Save settings</button><button type="button" id="apply">Apply &amp; restart media</button></div>
+			</form>
+
+		</div>
+		<p id="message" role="status" aria-live="polite"></p>
+	</main>
+	<footer>Tellybox HomeLab · <span data-server-version hidden></span><p>Installation settings are kept off the public viewing route.</p></footer>
+</body>
+</html>

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width,initial-scale=1">
+	<meta name="theme-color" content="#101310">
+	<title>Ask Tellybox</title>
+	<link rel="icon" href="/icon.svg" type="image/svg+xml">
+	<link rel="stylesheet" href="/style.css">
+	<link rel="stylesheet" href="/agent.css">
+</head>
+<body class="agent-page">
+	<header class="topbar">
+		<a class="brand" href="/" aria-label="Tellybox home"><img class="brand-logo" src="/tellybox-wordmark.png" alt="Tellybox"></a>
+		<div class="agent-who" id="who" role="status">Checking…</div>
+	</header>
+	<main class="agent-shell">
+		<div class="agent-heading">
+			<div>
+				<p class="eyebrow">TELLYBOX ASSISTANT</p>
+				<h1>Ask what is wrong</h1>
+				<p class="agent-intro">Answers are checked against this server, not guessed. Administrators can also run checks and make repairs; everyone else gets a read-only answer.</p>
+			</div>
+			<a class="agent-settings" id="settingsLink" href="/settings#assistantSettings" hidden>Assistant settings</a>
+		</div>
+
+		<div class="agent-card">
+			<div id="log" class="agent-log" role="log" aria-live="polite" aria-relevant="additions text">
+				<div class="agent-empty" id="empty">
+					<p>Ask about playback, a channel, a download or an error message.</p>
+					<p class="agent-examples">“Why won't the bedroom TV play?” · “Is the server healthy?” · “Tail the last 20 Tellybox log lines.”</p>
+				</div>
+			</div>
+
+			<form id="composer" class="agent-composer">
+				<label class="sr-only" for="text">Your question</label>
+				<textarea id="text" rows="2" maxlength="2000" placeholder="Why won't the bedroom TV play?" autocomplete="off" required></textarea>
+				<div class="agent-actions">
+					<span id="status" class="agent-status" role="status"></span>
+					<button type="button" id="retry" class="button secondary" hidden>Check again</button>
+					<button type="button" id="stop" class="button secondary" hidden>Stop</button>
+					<button type="submit" id="send" class="button primary">Ask</button>
+				</div>
+			</form>
+		</div>
+		<p class="agent-foot">The assistant can read logs and the repo. It cannot push to git, and it never receives your password. Answers can be wrong; check anything destructive.</p>
+	</main>
+	<script src="/agent-markdown.js" defer></script>
+	<script src="/agent.js" defer></script>
+</body>
+</html>
