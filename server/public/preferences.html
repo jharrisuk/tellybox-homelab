@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head><script src="/admin-nav.js"></script>
+	<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+	<meta name="theme-color" content="#101310"><title>Watching settings &middot; Tellybox</title>
+	<link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/style.css">
+	<script src="/navigation.js?v=20261202" defer></script><script src="/viewer-preferences.js" defer></script><script src="/still-watching-choice.js" defer></script><script src="/account-devices.js" defer></script>
+</head>
+<body class="settings-page">
+	<header class="topbar"><a class="brand" href="/" aria-label="Tellybox home"><img class="brand-logo" src="/tellybox-wordmark.png" alt="Tellybox"></a><button class="menu-toggle" id="menuToggle" aria-controls="siteNavigation" aria-expanded="false"><span class="menu-icon" aria-hidden="true">&#9776;</span><span>Menu</span></button><div id="siteNavigation" class="navigation-panel"><nav aria-label="Primary"><a class="nav-item" href="/">Home</a><a class="nav-item" href="/discover">Discover</a><a class="nav-item nav-coming" href="/coming-soon">Coming soon</a><a class="nav-item" href="/?view=movies">Films</a><a class="nav-item" href="/?view=tvshows">Series</a><a class="nav-item" href="/?view=livetv">Live TV</a><a class="nav-item" href="/?view=nonstop">24/7</a><a class="nav-item" href="/?view=recordings">Recordings</a><a class="nav-item" href="/search">Search</a><a class="nav-item" href="/activity" hidden>Activity</a></nav><div class="account-actions"><a href="/settings" id="remoteSettings">Settings</a></div></div></header>
+	<main class="settings-shell">
+		<p class="eyebrow">MAKE YOURSELF AT HOME</p><h1>Watching settings</h1><p class="settings-intro">These preferences belong to this browser. Leave a choice alone to follow the server default; change it to save your own.</p><p class="settings-back"><a href="/">&larr; Back to watching</a></p>
+		<section class="settings-box" aria-labelledby="browserPreferences">
+			<div class="settings-heading"><div><h2 id="browserPreferences">Playback preferences</h2><p>Shared with the player in this browser. Reset any choice to follow the server again.</p></div></div>
+			<label class="preference-row"><span><strong>English subtitles</strong><small>Choose the first available English track when a title starts. You can still change it in the player.</small></span><input id="englishSubtitles" type="checkbox"></label>
+			<div class="preference-actions"><small class="preference-state" data-preference-state="englishSubtitles">Checking the server default...</small><button class="button quiet" type="button" data-preference-reset="englishSubtitles" hidden>Use server defaults</button></div>
+			<label class="preference-row"><span><strong>Play the next episode</strong><small>Show a cancelable 10-second countdown when an episode is ending.</small></span><input id="autoNext" type="checkbox"></label>
+			<div class="preference-actions"><small class="preference-state" data-preference-state="autoNext">Checking the server default...</small><button class="button quiet" type="button" data-preference-reset="autoNext" hidden>Use server defaults</button></div>
+			<label class="preference-row"><span><strong>Always skip intros</strong><small>Only confirmed episode intros. Recaps, credits and the manual Skip button are unchanged.</small></span><input id="skipIntros" type="checkbox"></label>
+			<div class="preference-actions"><small class="preference-state" data-preference-state="skipIntros">Checking the server default...</small><button class="button quiet" type="button" data-preference-reset="skipIntros" hidden>Use server defaults</button></div>
+			<label class="preference-row" id="stillWatchingRow"><span><strong>Ask if still watching</strong><small>After this much healthy playback, ask before stopping and give sixty seconds to answer. Paused, hidden, seeking and buffering time is not counted, and Keep watching starts the full interval again.</small></span><span class="preference-control"><select id="stillWatchingThreshold" data-still-watching aria-describedby="stillWatchingThresholdState"><option value="off">Off</option><option value="2h">2 hours</option><option value="3h" selected>3 hours</option><option value="4h">4 hours</option></select></span></label>
+			<div class="preference-actions"><small class="preference-state" id="stillWatchingThresholdState" data-still-watching-state>Default: 3 hours of healthy playback.</small></div>
+		</section>
+		<section class="settings-box" id="accountDevices" aria-labelledby="accountDevicesHeading" hidden>
+			<div class="settings-heading"><div><h2 id="accountDevicesHeading">Your account &amp; devices</h2><p id="accountSummary"></p></div></div>
+			<p class="auth-note" id="deviceAllowanceSummary"></p>
+			<p class="auth-note" id="accountUsageSummary"></p>
+			<div id="accountDeviceList" class="access-list"></div>
+			<form id="linkDeviceForm">
+				<label class="auth-field" for="linkDeviceCode">Code shown on your phone or TV<input id="linkDeviceCode" name="code" maxlength="8" autocomplete="off" autocapitalize="characters" spellcheck="false" required></label>
+				<button class="button primary" type="submit">Link device</button>
+			</form>
+			<p id="linkDeviceMessage" role="status"></p>
+			<p class="auth-note">Open Tellybox on the phone or TV and enter the 8-character code it shows here. A pending TV can also be approved under Settings &gt; People &amp; access &gt; App devices. Codes work once and expire; ask the device to show a new one if it has. Removing a device frees its slot; ask an administrator to change your allowances.</p>
+		</section>
+		<p class="auth-note">You can change these choices again from this page. Server access and installation settings stay with the administrator.</p>
+	</main>
+	<footer><a class="credits-link" href="/legal.html">Credits &amp; licences</a></footer>
+</body>
+</html>
+
